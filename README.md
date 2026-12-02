@@ -77,8 +77,10 @@ docker run --rm -v "$PWD/trust/sigill:/trust:ro" ghcr.io/sigill-ai/image-gate:0.
 | `tsa-baltstamp-qtsa-tsu1.pem` | BalTstamp QTSA TSU1 (qualified TSA) | `53c9935a6122d59fc3192d777ad8bfc76f281161a542c3b4c2b85ec86b07ddaf` |
 | `tsa-sk-timestamping-unit-2026e.pem` | SK TIMESTAMPING UNIT 2026E — SK ID Solutions (qualified TSA) | `86d87d246453a3edce59be8e9c679d5fc0d30d247cb57666efb4ec59d31691eb` |
 
-The same four files are what you pin to accept images sealed with the Sigill Platform Seal. For images sealed
-with your own organisation's certificate, pin that certificate instead of the first file; the two timestamp
+The same four files are what you pin to accept images sealed with the Sigill Platform Seal. **Every Sigill
+organisation can seal with the Platform Seal**, so pinning it admits images sealed through any Sigill account —
+and the check above shows that image-gate was sealed through Sigill, not by whom. To gate on who sealed, use
+your own organisation's certificate and pin that instead of the first file; the two timestamp
 authorities and the post-quantum certificate stay the same. Timestamp authorities replace their signing
 certificates from time to time, so this set will grow; SK ID's RSA unit is not in it yet.
 
