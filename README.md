@@ -20,18 +20,18 @@ It does not prove how the image was built or that it is free of vulnerabilities.
 ## Check an image by hand
 
 ```sh
-docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate \
+docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate:0.1.0 \
   verify ghcr.io/acme/payments-api:v2.4.1 --trust-dir /trust --report /trust/report.xml
 ```
 
 ```
-image       ghcr.io/acme/payments-api:v2.4.1@sha256:9b1f…c07a
-seal        CAdES, RSASSA-PSS, SHA256
-sealed by   Acme AS (NTRNO-999999999) · pinned certificate
-time        2026-12-02 09:14:03 UTC · timestamp by Example TSA (pinned, not qualified)
-verdict     PASS
-reason      Sealed by Acme AS (NTRNO-999999999) 2026-12-02 09:14:03 UTC.
-report      /trust/report.xml (ETSI TS 119 102-2)
+image         ghcr.io/acme/payments-api:v2.4.1@sha256:9b1f…c07a
+seal          CAdES, RSASSA-PSS, SHA256
+sealed by     Acme AS (NTRNO-999999999) · pinned certificate
+time          2026-12-02 09:14:03 UTC · timestamp by Example TSA (pinned, not qualified)
+verdict       PASS
+reason        Sealed by Acme AS (NTRNO-999999999) 2026-12-02 09:14:03 UTC.
+report        /trust/report.xml (ETSI TS 119 102-2)
 ```
 
 Exit code 0 means every image is allowed, 1 means at least one is refused. Use it as a pipeline step anywhere
@@ -64,7 +64,7 @@ channel before pinning anything.
 ```sh
 kubectl create namespace image-gate
 kubectl -n image-gate create configmap image-gate-trust --from-file=trust/
-helm -n image-gate install image-gate ./chart -f values.yaml
+helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate --version 0.1.0 -f values.yaml
 ```
 
 - **Pods** are checked when created. A tag is rewritten to the digest that was checked
