@@ -13,5 +13,7 @@ RUN --mount=type=cache,target=/root/.m2 mvn -q -B package -DskipTests \
 FROM gcr.io/distroless/java21-debian12:nonroot
 COPY --from=build /app /app
 COPY LICENSE /app/LICENSE
-ENTRYPOINT ["/usr/bin/java", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", "/app/image-gate.jar"]
+# MaxRAMPercentage: the JVM's default heap is a quarter of the container's memory, too little to hold the EU trusted lists.
+# The full JIT stays on: checking the lists' signatures is five to ten times slower without it.
+ENTRYPOINT ["/usr/bin/java", "-XX:+UseSerialGC", "-XX:MaxRAMPercentage=70", "-jar", "/app/image-gate.jar"]
 CMD ["serve"]

@@ -4,9 +4,9 @@ Lets a container image run only when it carries a valid **eIDAS seal**: a detach
 image digest, made with an organisation's certificate and carrying an RFC 3161 timestamp.
 
 - **The verdict is EU DSS's**, the European Commission's validation library (ETSI EN 319 102-1) — not ours.
-- **Trust comes from the EU trusted lists, or from certificates you pin.** With the lists, the gate tells you what
-  the seal is under eIDAS — for a Sigill seal: `AdESeal-QC`, an advanced electronic seal supported by a qualified
-  certificate, with a qualified timestamp.
+- **Trust comes from the EU trusted lists, or from certificates you pin.** With the lists, the gate reports how
+  EU DSS classifies the seal — for a Sigill seal: `AdESeal-QC`, an advanced electronic seal supported by a
+  qualified certificate, with a qualified timestamp.
 - **The gate never calls Sigill.** It reads the seal from the registry, next to the image, and checks it against
   trust material it holds locally. Sigill takes part once, when the image is sealed.
 - **One verifier, two wrappers today:** a Kubernetes admission webhook and a command-line tool for pipelines.
@@ -87,19 +87,28 @@ policies:
     timestamp: {qualified: true}
 ```
 
-- **`trust: eu-trusted-list`** admits a seal only when the lists confirm its certificate as qualified (`AdESeal-QC`,
-  `QESeal` and their signature counterparts). The lists vouch for every organisation that holds such a certificate,
-  so the rule must name yours: `organizationIdentifier` is mandatory.
+- **`trust: eu-trusted-list`** admits a seal only when the lists confirm its certificate as a qualified
+  certificate for electronic seals (`AdESeal-QC` or `QESeal`). A person's qualified signature does not count, even
+  when their certificate carries the organisation's identifier. The lists vouch for every organisation that holds
+  such a certificate, so the rule must name yours: `organizationIdentifier` is mandatory.
+- **Every timestamp in the seal must be qualified** under that trust. The earliest timestamp decides when the seal
+  was made, also for judging a revocation, so one of a lesser kind is refused.
+- **Only qualified services count**, and only for the periods in which they were granted: CAs for qualified
+  certificates, qualified timestamp authorities, and those CAs' OCSP responders. Withdrawn services and
+  non-qualified ones on the lists are no trust anchors here.
 - **`timestamp: {qualified: true}`** can be met under either kind of trust, once the lists are loaded.
 - **Under `trust: pinned`** the lists only add what the seal and its timestamp are. They never make a certificate
   you have not pinned trusted.
-- **How the lists are trusted.** The list of lists must be signed by a certificate announced in the Official
-  Journal of the EU; the gate carries those ([`eu-lotl-signers.pem`](src/main/resources/eu-lotl-signers.pem), as
-  distributed with EU DSS) and follows later changes of signer from there. A list whose signature does not verify,
-  or that has expired, is left out.
+- **How the lists are trusted.** The list of lists must be signed by one of the European Commission's signing
+  certificates the gate carries ([`eu-lotl-signers.pem`](src/main/resources/eu-lotl-signers.pem): the six the
+  current list names as its signers, taken from the EU DSS project); later changes of signer are followed from
+  there. A list whose signature does not verify, or that has expired, is left out — seals that depend on it are
+  then refused, and the gate logs which lists are left out and which expire within a week.
+- **Revocation** is judged from what the seal itself carries, or from a `*.crl` in the trust directory. The gate
+  fetches none.
 - **Offline.** The gate reads the directory and never the network, unless you start it with
   `--eu-trusted-lists-refresh HOURS`. Fill the directory where there is a network path and carry it to the site,
-  like the images.
+  like the images. A list that cannot be fetched stays in use from its last good copy until that expires.
 - A hybrid seal still needs its post-quantum certificate pinned: no trusted list covers those yet.
 
 ### Verify image-gate itself
@@ -143,8 +152,8 @@ helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate 
 - `failurePolicy: Fail`, two replicas and a disruption budget. `kube-system` and the gate's own namespace are
   exempt. Updates to running pods reach the gate only when an image changes.
 - With `networkPolicy.enabled`, the gate's namespace can reach DNS and what you list (the registry), nothing else.
-- `euTrustedLists.enabled` loads the EU trusted lists: fetched by the gate every `refreshHours`, or with
-  `refreshHours: 0` only read from a volume you fill (`existingClaim`).
+- `euTrustedLists.enabled` loads the EU trusted lists: fetched by the gate every `refreshHours`, or only read,
+  from a volume you fill (`existingClaim`, mounted read-only).
 
 ```
 $ kubectl apply -f payments-api.yaml

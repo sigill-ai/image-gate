@@ -1,3 +1,8 @@
+{{- with .Values.euTrustedLists }}
+{{- if and .enabled (not .existingClaim) (le (int .refreshHours) 0) }}
+{{- fail "euTrustedLists: with refreshHours 0 the gate never fetches the lists, so it needs existingClaim, a volume that holds them" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -41,7 +46,7 @@ spec:
             - --report=/var/lib/image-gate/reports
             {{- if .Values.euTrustedLists.enabled }}
             - --eu-trusted-lists=/var/lib/image-gate/eu-trusted-lists
-            - --eu-trusted-lists-refresh={{ .Values.euTrustedLists.refreshHours | int }}
+            - --eu-trusted-lists-refresh={{ if .Values.euTrustedLists.existingClaim }}0{{ else }}{{ .Values.euTrustedLists.refreshHours | int }}{{ end }}
             {{- end }}
             {{- if .Values.dockerConfigSecret }}
             - --docker-config=/etc/image-gate/docker/.dockerconfigjson
@@ -67,7 +72,7 @@ spec:
             - {name: reports, mountPath: /var/lib/image-gate/reports}
             - {name: tmp, mountPath: /tmp}
             {{- if .Values.euTrustedLists.enabled }}
-            - {name: eu-trusted-lists, mountPath: /var/lib/image-gate/eu-trusted-lists}
+            - {name: eu-trusted-lists, mountPath: /var/lib/image-gate/eu-trusted-lists, readOnly: {{ if .Values.euTrustedLists.existingClaim }}true{{ else }}false{{ end }}}
             {{- end }}
             {{- if .Values.dockerConfigSecret }}
             - {name: docker, mountPath: /etc/image-gate/docker, readOnly: true}
@@ -81,7 +86,7 @@ spec:
         {{- if .Values.euTrustedLists.enabled }}
         - name: eu-trusted-lists
           {{- if .Values.euTrustedLists.existingClaim }}
-          persistentVolumeClaim: {claimName: {{ .Values.euTrustedLists.existingClaim }}}
+          persistentVolumeClaim: {claimName: {{ .Values.euTrustedLists.existingClaim }}, readOnly: true}
           {{- else }}
           emptyDir: {}
           {{- end }}

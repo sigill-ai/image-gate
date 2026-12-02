@@ -23,11 +23,17 @@ trustConfigMap: image-gate-trust
 # qualified. The gate checks the lists' signatures, starting from the certificates published in the Official Journal.
 euTrustedLists:
   enabled: false
-  # Hours between fetches from ec.europa.eu and the national list hosts (HTTPS; with networkPolicy.enabled, allow
-  # that egress). 0 = the gate never fetches: it only reads `existingClaim`, which you fill from somewhere that has
-  # a network path:  image-gate trusted-lists <directory>
+  # Either the gate fetches the lists itself, into a scratch volume per pod, every `refreshHours`: from
+  # ec.europa.eu and about thirty national hosts, one of them over plain HTTP (the lists are signed). With
+  # networkPolicy.enabled, allow that egress.
   refreshHours: 24
-  existingClaim: ""    # a PersistentVolumeClaim holding the lists; empty = a scratch volume per pod
+  # Or it only reads them, and never the network: name a PersistentVolumeClaim that holds the lists, mounted
+  # read-only (`refreshHours` is then ignored). Fill it where there is a network path:
+  #   image-gate trusted-lists <directory>
+  # With more than one replica the claim must be mountable from every node the pods land on (ReadOnlyMany or
+  # ReadWriteMany). Lists expire, typically within six months: refill the volume before they do; the gate logs
+  # which lists run out within a week.
+  existingClaim: ""
 
 # Registry credentials for the gate: the name of a kubernetes.io/dockerconfigjson Secret. Empty = anonymous.
 dockerConfigSecret: ""

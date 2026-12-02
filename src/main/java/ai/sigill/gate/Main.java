@@ -63,8 +63,9 @@ public class Main {
         }
         if (cmd.equals("certs") && !images.isEmpty() && opt.containsKey("out")) return certs(images, Path.of(opt.get("out")));
         if (cmd.equals("trusted-lists") && images.size() == 1) {
-            int lists = new TrustedLists(Path.of(images.get(0)), false).refresh(true);
-            System.out.println(lists + " national trusted lists fetched into " + images.get(0) + ", signatures verified.");
+            TrustedLists eu = new TrustedLists(Path.of(images.get(0)), false);
+            int lists = eu.refresh(true);
+            System.out.println("Fetched into " + images.get(0) + ": " + eu.status() + ".");
             return lists > 0 ? 0 : 1;
         }
         Path report = path(opt, "report");
@@ -79,29 +80,31 @@ public class Main {
         if (opt.containsKey("eu-trusted-lists")) {
             long fetchEvery = Long.parseLong(opt.getOrDefault("eu-trusted-lists-refresh", "0"));   // hours; 0 = never fetch
             TrustedLists eu = new TrustedLists(path(opt, "eu-trusted-lists"), false);
-            // serve reads the directory before it answers, and fetches in the background: a slow or closed network
-            // must not keep the gate from starting. verify is a one-off, so it fetches first.
+            // verify is a one-off, so it fetches first. serve reads the directory before it answers, and fetches before
+            // answering only when the directory gave it nothing to go on; later fetches run in the background.
             int lists = eu.refresh(fetchEvery > 0 && !serve);
-            verifier.euTrustedLists(eu.source);
-            System.err.println("image-gate: " + lists + " EU trusted lists in use" + (lists > 0 ? "" : " — until some are, `trust: eu-trusted-list` refuses everything"
+            if (serve && lists == 0 && fetchEvery > 0) lists = eu.refresh(true);
+            verifier.euTrustedLists(eu::source);
+            System.err.println("image-gate: " + eu.status() + (lists > 0 ? "" : " — until some are, `trust: eu-trusted-list` refuses everything"
                 + (fetchEvery > 0 ? "" : "; fill the directory with `image-gate trusted-lists`")));
             if (serve) {
-                // Now, then every hour: read the directory again; fetch when it is time, or while there is nothing to go on.
+                // Every hour: read the directory again, and fetch when it is time or while there is nothing to go on.
                 var timer = Executors.newSingleThreadScheduledExecutor(r -> {
                     Thread t = new Thread(r, "eu-trusted-lists");
                     t.setDaemon(true);
                     return t;
                 });
                 long[] hour = {0};
+                String[] said = {eu.status()};
                 timer.scheduleWithFixedDelay(() -> {
                     try {
-                        boolean fetch = fetchEvery > 0 && (hour[0]++ % fetchEvery == 0 || eu.valid() == 0);
-                        int now = eu.refresh(fetch);
-                        if (fetch) System.err.println("image-gate: EU trusted lists fetched, " + now + " in use");
-                    } catch (RuntimeException e) {
-                        System.err.println("image-gate: reloading the EU trusted lists failed: " + e.getMessage());
+                        eu.refresh(fetchEvery > 0 && (++hour[0] % fetchEvery == 0 || eu.valid() == 0));
+                        String now = eu.status();   // a list that expired or went missing must not pass unnoticed
+                        if (!now.equals(said[0])) System.err.println("image-gate: " + (said[0] = now));
+                    } catch (Throwable e) {   // also an Error: an exception that escapes would end the schedule for good
+                        System.err.println("image-gate: reloading the EU trusted lists failed: " + e);
                     }
-                }, fetchEvery > 0 ? 0 : 1, 1, TimeUnit.HOURS);
+                }, 1, 1, TimeUnit.HOURS);
             }
         }
 
@@ -127,7 +130,7 @@ public class Main {
                     + (s.pinnedCertificate() ? " · pinned certificate" : ""));
                 if (s.sealedAt() != null)
                     line("time", Gate.utc(s.sealedAt()) + " · " + (s.qualifiedTimestamp() ? "qualified timestamp by " + s.tsa() + " (EU trusted lists)"
-                        : "timestamp by " + s.tsa() + " (pinned)"));
+                        : "timestamp by " + s.tsa()));
                 if (s.revokedAt() != null) line("revocation", "certificate revoked " + Gate.utc(s.revokedAt()));
                 if (s.postQuantum() != null && s.postQuantumFailure() == null)
                     line("post-quantum", "ML-DSA signature by " + s.postQuantum() + " verified (pinned certificate; checked outside EU DSS)");

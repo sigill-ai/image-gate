@@ -51,6 +51,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /**
@@ -70,13 +71,15 @@ public class SealVerifier {
      * @param postQuantumFailure why the seal's post-quantum signature does not hold; null when it holds or is absent
      * @param level              how EU DSS classifies the seal against the EU trusted lists, e.g. "AdESeal-QC"; null
      *                           when no lists are loaded or they do not cover its certificate
-     * @param qualifiedCertificate the lists say its certificate is a qualified one
+     * @param qualifiedCertificate the lists say its certificate is a qualified certificate for electronic seals
+     * @param unqualifiedTimestamp the seal carries a timestamp the lists do not confirm as qualified
      */
     public record Seal(Indication indication, SubIndication subIndication, List<String> errors,
                        String organization, String organizationIdentifier, String commonName,
                        boolean pinnedCertificate, Instant sealedAt, boolean qualifiedTimestamp, String tsa,
                        String algorithm, Instant revokedAt, String etsiReport,
-                       String postQuantum, String postQuantumFailure, String level, boolean qualifiedCertificate) {
+                       String postQuantum, String postQuantumFailure, String level, boolean qualifiedCertificate,
+                       boolean unqualifiedTimestamp) {
         String sealer() {
             String who = organization != null ? organization : commonName != null ? commonName : "an unnamed certificate";
             return organizationIdentifier == null ? who : who + " (" + organizationIdentifier + ")";
@@ -92,13 +95,15 @@ public class SealVerifier {
     private static final Set<String> ML_DSA = Set.of("2.16.840.1.101.3.4.3.17", "2.16.840.1.101.3.4.3.18", "2.16.840.1.101.3.4.3.19");
     private static final String SHA256_OID = "2.16.840.1.101.3.4.2.1", SHA512_OID = "2.16.840.1.101.3.4.2.3";
     private static final Provider BC = new BouncyCastleProvider();   // used directly, never registered globally
-    // The levels at which the EU trusted lists vouch for the certificate: qualified seals and signatures, and
-    // advanced ones supported by a qualified certificate.
-    private static final Set<SignatureQualification> QUALIFIED_CERTIFICATE = Set.of(
-        SignatureQualification.QESEAL, SignatureQualification.QESIG, SignatureQualification.UNKNOWN_QC_QSCD,
-        SignatureQualification.ADESEAL_QC, SignatureQualification.ADESIG_QC, SignatureQualification.UNKNOWN_QC);
+    // The levels at which the EU trusted lists vouch for the certificate as a qualified certificate for electronic
+    // seals. A natural person's signature certificate can carry their employer's identifier, so signatures do not
+    // count. The "indeterminate" variants say the same of the certificate when the signature itself is not settled
+    // (revocation unknown, or revoked): Gate.judge deals with that from the indication.
+    private static final Set<SignatureQualification> QUALIFIED_SEAL_CERTIFICATE = Set.of(
+        SignatureQualification.QESEAL, SignatureQualification.ADESEAL_QC,
+        SignatureQualification.INDETERMINATE_QESEAL, SignatureQualification.INDETERMINATE_ADESEAL_QC);
 
-    private volatile TrustedListsCertificateSource euLists;   // null: no EU trusted lists loaded
+    private volatile Supplier<TrustedListsCertificateSource> euLists;   // null: no EU trusted lists loaded
     private final CommonTrustedCertificateSource pinned = new CommonTrustedCertificateSource();
     private final List<byte[]> pinnedDer = new ArrayList<>();   // every pinned certificate, including key types DSS cannot use
     private final List<byte[]> crls = new ArrayList<>();
@@ -134,7 +139,7 @@ public class SealVerifier {
     public int anchors() { return pinnedDer.size(); }
 
     /** The EU trusted lists to validate against under {@code trust: eu-trusted-list}, and to read qualification from. */
-    public void euTrustedLists(TrustedListsCertificateSource lists) { euLists = lists; }
+    public void euTrustedLists(Supplier<TrustedListsCertificateSource> lists) { euLists = lists; }
 
     /**
      * @param digest   the image digest, {@code sha256:<hex>}; the seal must cover exactly this value
@@ -142,7 +147,7 @@ public class SealVerifier {
      *                 their SHA-512); null when only the digest is known
      */
     public List<Seal> verify(byte[] p7s, String digest, byte[] manifest, String trust) {
-        TrustedListsCertificateSource lists = euLists;
+        TrustedListsCertificateSource lists = euLists == null ? null : euLists.get();
         boolean eu = "eu-trusted-list".equals(trust);
         if (eu && lists == null)
             return List.of(failed("this gate has no EU trusted lists loaded (start it with --eu-trusted-lists)"));
@@ -193,6 +198,12 @@ public class SealVerifier {
 
             SignatureQualification level = qualification == null ? null : qualification.getSignatureQualification(id);
             if (level == SignatureQualification.NA) level = null;
+            // DSS takes the earliest timestamp it accepts as the sealing time, also for judging revocation. So one
+            // timestamp of a lesser kind is enough to move that time; Gate.judge refuses it under the EU lists.
+            boolean unqualified = false;
+            if (qualification != null)
+                for (TimestampWrapper t : sig.getTimestampList())
+                    unqualified |= qualification.getTimestampQualification(t.getId()) != TimestampQualification.QTSA;
 
             PostQuantum pq = postQuantum(p7s, sha256, sha512, sealedAt);
             seals.add(new Seal(sr.getIndication(id), sr.getSubIndication(id),
@@ -204,7 +215,8 @@ public class SealVerifier {
                 "CAdES, " + sig.getEncryptionAlgorithm().getName()
                     + ", " + (sig.getDigestAlgorithm() == null ? "?" : sig.getDigestAlgorithm().getName()),
                 revokedAt, etsi, pq == null ? null : pq.signer, pq == null ? null : pq.failure,
-                level == null ? null : level.getReadable(), level != null && QUALIFIED_CERTIFICATE.contains(level)));
+                level == null ? null : level.getReadable(), level != null && QUALIFIED_SEAL_CERTIFICATE.contains(level),
+                unqualified));
         }
         return seals.isEmpty() ? List.of(failed("the seal contains no classic signature this gate can validate")) : seals;
     }
@@ -303,6 +315,6 @@ public class SealVerifier {
 
     private static Seal failed(String why) {
         return new Seal(Indication.TOTAL_FAILED, SubIndication.FORMAT_FAILURE, List.of(why),
-            null, null, null, false, null, false, null, "?", null, null, null, null, null, false);
+            null, null, null, false, null, false, null, "?", null, null, null, null, null, false, false);
     }
 }

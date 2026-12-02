@@ -49,7 +49,7 @@ public class Gate {
 
     private record Loaded(Policy policy, Registry registry, FileTime modified) {}
     private record Key(String name, String digest, Rule rule) {}
-    private record Cached(Verdict verdict, String reason, Seal seal, long expires) {}
+    record Cached(Verdict verdict, String reason, Seal seal, long expires) {}
 
     private final Path policyFile, dockerConfig, reportDir;
     private final SealVerifier verifier;
@@ -166,7 +166,7 @@ public class Gate {
     }
 
     /** The checks, in fixed order; the first "no" decides. */
-    private static Cached judge(Rule rule, Seal s) {
+    static Cached judge(Rule rule, Seal s) {
         // 1. The seal is a valid signature over this digest, by a certificate this gate trusts.
         if (s.indication() != Indication.TOTAL_PASSED
             && !(s.indication() == Indication.INDETERMINATE
@@ -179,10 +179,15 @@ public class Gate {
         }
         // A hybrid seal is only as good as both of its signatures.
         if (s.postQuantumFailure() != null) return fail(s, s.postQuantumFailure());
-        // Under the EU trusted lists a chain to a listed service is not enough: the lists must call the certificate qualified.
-        if ("eu-trusted-list".equals(rule.trust()) && !s.qualifiedCertificate())
-            return fail(s, "Sealed by " + s.sealer() + ", whose certificate the EU trusted lists do not confirm as qualified"
-                + (s.level() == null ? "." : " (" + s.level() + ")."));
+        if ("eu-trusted-list".equals(rule.trust())) {
+            // A chain to a listed service is not enough: the lists must call it a qualified certificate for seals.
+            if (!s.qualifiedCertificate())
+                return fail(s, "Sealed by " + s.sealer() + ", whose certificate the EU trusted lists do not confirm as a qualified certificate for electronic seals"
+                    + (s.level() == null ? "." : " (" + s.level() + ")."));
+            // The earliest timestamp decides when the seal was made, so each one has to be of the kind the lists vouch for.
+            if (s.unqualifiedTimestamp())
+                return fail(s, "The seal carries a timestamp that is not qualified. Under the EU trusted lists every timestamp in a seal must be.");
+        }
         // 2. It names the expected organisation.
         var want = rule.seal();
         if (want != null && ((want.organizationIdentifier() != null && !want.organizationIdentifier().equals(s.organizationIdentifier()))
