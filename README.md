@@ -59,6 +59,29 @@ image-gate certs seal.p7s --out ./candidates
 That output is what the seal claims. Compare it with what the sealing organisation tells you through another
 channel before pinning anything.
 
+### Verify image-gate itself
+
+Every release of this image and its Helm chart is sealed by Sigill (a hybrid seal with a qualified timestamp).
+[`trust/sigill/`](trust/sigill) holds the certificates for checking that:
+
+```sh
+git clone https://github.com/sigill-ai/image-gate && cd image-gate
+docker run --rm -v "$PWD/trust/sigill:/trust:ro" ghcr.io/sigill-ai/image-gate:0.1.0 \
+  verify ghcr.io/sigill-ai/image-gate:0.1.0 ghcr.io/sigill-ai/charts/image-gate:0.1.0 --trust-dir /trust
+```
+
+| File | Certificate | SHA-256 fingerprint |
+|---|---|---|
+| `sigill-platform-seal.pem` | Sigill Platform Seal — SIGILL AS, NTRNO-937 798 970 | `39828640c66a5cfbbf16ab83c1d7b12ac35edf25dfbbe897526abb670e3a4df7` |
+| `sigill-platform-pqc-seal.pem` | Sigill Platform PQC Seal (ML-DSA-87) | `5af74187675348019023b080f1538525e3508f9539f911301ecd6d1ece6733b3` |
+| `tsa-baltstamp-qtsa-tsu1.pem` | BalTstamp QTSA TSU1 (qualified TSA) | `53c9935a6122d59fc3192d777ad8bfc76f281161a542c3b4c2b85ec86b07ddaf` |
+| `tsa-sk-timestamping-unit-2026e.pem` | SK TIMESTAMPING UNIT 2026E — SK ID Solutions (qualified TSA) | `86d87d246453a3edce59be8e9c679d5fc0d30d247cb57666efb4ec59d31691eb` |
+
+The same four files are what you pin to accept images sealed with the Sigill Platform Seal. For images sealed
+with your own organisation's certificate, pin that certificate instead of the first file; the two timestamp
+authorities and the post-quantum certificate stay the same. Timestamp authorities replace their signing
+certificates from time to time, so this set will grow; SK ID's RSA unit is not in it yet.
+
 ## Kubernetes
 
 ```sh
