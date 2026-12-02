@@ -39,10 +39,19 @@ spec:
             - --tls-cert=/etc/image-gate/tls/tls.crt
             - --tls-key=/etc/image-gate/tls/tls.key
             - --report=/var/lib/image-gate/reports
+            {{- if .Values.euTrustedLists.enabled }}
+            - --eu-trusted-lists=/var/lib/image-gate/eu-trusted-lists
+            - --eu-trusted-lists-refresh={{ .Values.euTrustedLists.refreshHours | int }}
+            {{- end }}
             {{- if .Values.dockerConfigSecret }}
             - --docker-config=/etc/image-gate/docker/.dockerconfigjson
             {{- end }}
           ports: [{name: https, containerPort: 8443}]
+          # Reading and checking the EU trusted lists at start can take a minute on a busy node.
+          startupProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            periodSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet: {path: /healthz, port: https, scheme: HTTPS}
             periodSeconds: 5
@@ -57,6 +66,9 @@ spec:
             - {name: tls, mountPath: /etc/image-gate/tls, readOnly: true}
             - {name: reports, mountPath: /var/lib/image-gate/reports}
             - {name: tmp, mountPath: /tmp}
+            {{- if .Values.euTrustedLists.enabled }}
+            - {name: eu-trusted-lists, mountPath: /var/lib/image-gate/eu-trusted-lists}
+            {{- end }}
             {{- if .Values.dockerConfigSecret }}
             - {name: docker, mountPath: /etc/image-gate/docker, readOnly: true}
             {{- end }}
@@ -66,6 +78,14 @@ spec:
         - {name: tls, secret: {secretName: {{ .Release.Name }}-tls}}
         - {name: reports, emptyDir: {}}
         - {name: tmp, emptyDir: {}}
+        {{- if .Values.euTrustedLists.enabled }}
+        - name: eu-trusted-lists
+          {{- if .Values.euTrustedLists.existingClaim }}
+          persistentVolumeClaim: {claimName: {{ .Values.euTrustedLists.existingClaim }}}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
         {{- if .Values.dockerConfigSecret }}
         - {name: docker, secret: {secretName: {{ .Values.dockerConfigSecret }}}}
         {{- end }}

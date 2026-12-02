@@ -179,6 +179,10 @@ public class Gate {
         }
         // A hybrid seal is only as good as both of its signatures.
         if (s.postQuantumFailure() != null) return fail(s, s.postQuantumFailure());
+        // Under the EU trusted lists a chain to a listed service is not enough: the lists must call the certificate qualified.
+        if ("eu-trusted-list".equals(rule.trust()) && !s.qualifiedCertificate())
+            return fail(s, "Sealed by " + s.sealer() + ", whose certificate the EU trusted lists do not confirm as qualified"
+                + (s.level() == null ? "." : " (" + s.level() + ")."));
         // 2. It names the expected organisation.
         var want = rule.seal();
         if (want != null && ((want.organizationIdentifier() != null && !want.organizationIdentifier().equals(s.organizationIdentifier()))
@@ -202,6 +206,7 @@ public class Gate {
                 + ", but the certificate's status at that time cannot be established (" + s.subIndication() + "): "
                 + String.join(" ", s.errors()), s, System.currentTimeMillis() + OTHER_TTL_MS);
         return new Cached(Verdict.PASS, "Sealed by " + s.sealer() + " " + UTC.format(s.sealedAt())
+            + (s.level() == null ? "" : ", " + s.level())
             + (s.qualifiedTimestamp() ? ", qualified timestamp" : "")
             + (s.postQuantum() == null ? "." : "; post-quantum signature by " + s.postQuantum() + " verified."),
             s, System.currentTimeMillis() + PASS_TTL_MS);

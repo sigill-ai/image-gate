@@ -304,6 +304,84 @@ class GateTest {
         assertEquals(java.util.List.of("seal", "tsa", "pqc"), found.stream().map(SealVerifier.Signer::role).toList());
     }
 
+    // ── the EU trusted lists ────────────────────────────────────────────────────────────────────────────────
+
+    static final String SIGILL = "{organizationIdentifier: 'NTRNO-937 798 970'}";
+    static final String SIGILL_EU = "{trust: eu-trusted-list, organizationIdentifier: 'NTRNO-937 798 970'}";
+    static TrustedLists lists;
+
+    /**
+     * src/test/resources/eu-trusted-lists holds the EU list of lists and the Estonian and Lithuanian lists as fetched
+     * on 2026-12-02: the ones that cover the CA and the timestamp authority of the seal below.
+     * shortcut: these fixtures stop verifying when the certificates that signed them expire; fetch them again then.
+     */
+    static TrustedLists lists() throws Exception {
+        if (lists == null) {
+            lists = new TrustedLists(Path.of(GateTest.class.getResource("/eu-trusted-lists").toURI()), true);
+            assertEquals(2, lists.refresh(false), "the Estonian and the Lithuanian list must verify");
+        }
+        return lists;
+    }
+
+    /**
+     * src/test/resources/release is the production seal of image-gate 0.1.0: the Sigill Platform Seal, a qualified
+     * timestamp from BalTstamp, and a post-quantum signature. Every rule here also demands a qualified timestamp.
+     */
+    static Decision release(String name, String sealRule, boolean withLists, String... pinned) throws Exception {
+        Path fixture = Path.of(GateTest.class.getResource("/release/image-gate.manifest.json").toURI()).getParent();
+        Path trust = Files.createDirectory(tmp.resolve(name));
+        for (String file : pinned) Files.copy(fixture.resolve("trust/" + file), trust.resolve(file));
+        SealVerifier verifier = new SealVerifier(trust);
+        if (withLists) verifier.euTrustedLists(lists().source);
+        String digest = registry.push("sigill-ai/image-gate", name, Files.readAllBytes(fixture.resolve("image-gate.manifest.json")));
+        registry.attach("sigill-ai/image-gate", digest, Files.readAllBytes(fixture.resolve("image-gate.manifest.json.p7s")));
+        Policy policy = Policy.parse("policies:\n  - name: release\n    images: ['*']\n    seal: " + sealRule + "\n    timestamp: {qualified: true}\n");
+        return new Gate(policy, registry.client(), verifier).decide(registry.host() + "/sigill-ai/image-gate:" + name, Workload.NONE);
+    }
+
+    static final String PQC = "sigill-platform-pqc-seal.pem";
+    static final String[] ALL_PINNED = {"sigill-platform-seal.pem", PQC, "tsa-baltstamp-qtsa-tsu1.pem", "tsa-sk-timestamping-unit-2026e.pem"};
+
+    @Test void euTrustedListsVouchForAQualifiedCertificateAndTimestampWithNothingPinnedForThem() throws Exception {
+        Decision d = release("eu", SIGILL_EU, true, PQC);
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+        assertEquals("AdESeal-QC", d.seal().level());
+        assertTrue(d.seal().qualifiedTimestamp());
+        assertFalse(d.seal().pinnedCertificate());
+        assertTrue(d.reason().contains("AdESeal-QC, qualified timestamp"), d.reason());
+    }
+
+    @Test void euTrustedListsStillNeedTheExpectedOrganisation() throws Exception {
+        assertDenied(release("eu-other", "{trust: eu-trusted-list, organizationIdentifier: NTRNO-999999999}", true, PQC),
+            "not by the expected organisation NTRNO-999999999");
+    }
+
+    @Test void aSealTheEuTrustedListsDoNotCoverIsRefusedUnderThem() throws Exception {
+        String digest = push("eu-unlisted");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        SealVerifier verifier = new SealVerifier(tmp.resolve("eu"));   // holds only the post-quantum certificate
+        verifier.euTrustedLists(lists().source);
+        Decision d = gate("policies:\n  - name: eu\n    images: ['*']\n    seal: {trust: eu-trusted-list, organizationIdentifier: " + ACME_ID + "}\n", verifier)
+            .decide(repo + "@" + digest, Workload.NONE);
+        assertDenied(d, "Acme AS");
+    }
+
+    @Test void underPinnedTrustTheListsStillTellThatTheTimestampIsQualified() throws Exception {
+        Decision d = release("pinned-lists", SIGILL, true, ALL_PINNED);
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+        assertTrue(d.seal().pinnedCertificate());
+        assertEquals("AdESeal-QC", d.seal().level());
+    }
+
+    @Test void underPinnedTrustTheListsDoNotMakeAnUnpinnedSealTrusted() throws Exception {
+        assertDenied(release("pinned-nothing", SIGILL, true, PQC), "whose certificate this gate does not trust");
+    }
+
+    @Test void withoutTheListsNoTimestampCountsAsQualified() throws Exception {
+        assertDenied(release("no-lists", SIGILL, false, ALL_PINNED), "timestamp that is not qualified");
+        assertDenied(release("no-lists-eu", SIGILL_EU, false, ALL_PINNED), "no EU trusted lists loaded");
+    }
+
     // ── policy: down to the namespace and the pod ───────────────────────────────────────────────────────────
 
     static final String SCOPED = """
@@ -355,6 +433,8 @@ class GateTest {
         assertThrows(Exception.class, () -> Policy.parse("policies:\n  - name: x\n    images: ['*']\n    acton: allow\n"));
         assertThrows(IllegalArgumentException.class, () -> Policy.parse("mode: permissive\npolicies:\n  - name: x\n    images: ['*']\n"));
         assertThrows(IllegalArgumentException.class, () -> Policy.parse("policies:\n  - name: x\n    images: ['*']\n    timestamp: {sealedBefore: yesterday}\n"));
+        // The EU lists vouch for every organisation with a qualified certificate: a rule under them must name one.
+        assertThrows(IllegalArgumentException.class, () -> Policy.parse("policies:\n  - name: x\n    images: ['*']\n    seal: {trust: eu-trusted-list, organization: Acme AS}\n"));
     }
 
     @Test void imageReferencesAreNormalisedLikeARuntimeDoes() {

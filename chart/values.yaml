@@ -19,6 +19,16 @@ policy: |
 #   kubectl -n <namespace> create configmap image-gate-trust --from-file=trust/
 trustConfigMap: image-gate-trust
 
+# The EU trusted lists: needed for `seal.trust: eu-trusted-list` rules, and to tell that a seal or a timestamp is
+# qualified. The gate checks the lists' signatures, starting from the certificates published in the Official Journal.
+euTrustedLists:
+  enabled: false
+  # Hours between fetches from ec.europa.eu and the national list hosts (HTTPS; with networkPolicy.enabled, allow
+  # that egress). 0 = the gate never fetches: it only reads `existingClaim`, which you fill from somewhere that has
+  # a network path:  image-gate trusted-lists <directory>
+  refreshHours: 24
+  existingClaim: ""    # a PersistentVolumeClaim holding the lists; empty = a scratch volume per pod
+
 # Registry credentials for the gate: the name of a kubernetes.io/dockerconfigjson Secret. Empty = anonymous.
 dockerConfigSecret: ""
 

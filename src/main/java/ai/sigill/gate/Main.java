@@ -11,6 +11,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class Main {
     static final String USAGE = """
@@ -19,10 +21,15 @@ public class Main {
           image-gate verify <image>... [options]     check images; exit 0 = all allowed, 1 = denied, 2 = usage/error
           image-gate serve [options]                 Kubernetes admission webhook (/mutate, /validate, /healthz)
           image-gate certs <seal.p7s>... --out DIR   write the seal and TSA certificates a seal carries, to review and pin
+          image-gate trusted-lists DIR               fetch the EU trusted lists into DIR and check their signatures
 
         Options
           --trust-dir DIR       pinned trust material: *.pem|*.crt|*.cer are trust anchors (seal certificates, CAs,
                                 TSA certificates), *.crl is revocation data for certificates below a pinned CA
+          --eu-trusted-lists DIR   the EU trusted lists, as `image-gate trusted-lists` leaves them: needed for
+                                `trust: eu-trusted-list`, and to tell that a seal or a timestamp is qualified
+          --eu-trusted-lists-refresh HOURS   also fetch the lists into DIR at start, and again every HOURS;
+                                without it the gate only reads DIR, and never the network
           --policy FILE         policy YAML; without it every image needs a valid seal under the pinned trust
           --docker-config FILE  registry credentials (docker config.json); default: anonymous
           --report PATH         verify: write the ETSI TS 119 102-2 validation report here (a directory when
@@ -55,6 +62,11 @@ public class Main {
             } else opt.put(name, value);
         }
         if (cmd.equals("certs") && !images.isEmpty() && opt.containsKey("out")) return certs(images, Path.of(opt.get("out")));
+        if (cmd.equals("trusted-lists") && images.size() == 1) {
+            int lists = new TrustedLists(Path.of(images.get(0)), false).refresh(true);
+            System.out.println(lists + " national trusted lists fetched into " + images.get(0) + ", signatures verified.");
+            return lists > 0 ? 0 : 1;
+        }
         Path report = path(opt, "report");
         boolean serve = cmd.equals("serve");
         if (!(serve && images.isEmpty()) && !(cmd.equals("verify") && !images.isEmpty())) {
@@ -63,6 +75,35 @@ public class Main {
         }
         SealVerifier verifier = new SealVerifier(path(opt, "trust-dir"));
         Gate gate = new Gate(path(opt, "policy"), verifier, path(opt, "docker-config"), serve ? report : null);
+
+        if (opt.containsKey("eu-trusted-lists")) {
+            long fetchEvery = Long.parseLong(opt.getOrDefault("eu-trusted-lists-refresh", "0"));   // hours; 0 = never fetch
+            TrustedLists eu = new TrustedLists(path(opt, "eu-trusted-lists"), false);
+            // serve reads the directory before it answers, and fetches in the background: a slow or closed network
+            // must not keep the gate from starting. verify is a one-off, so it fetches first.
+            int lists = eu.refresh(fetchEvery > 0 && !serve);
+            verifier.euTrustedLists(eu.source);
+            System.err.println("image-gate: " + lists + " EU trusted lists in use" + (lists > 0 ? "" : " — until some are, `trust: eu-trusted-list` refuses everything"
+                + (fetchEvery > 0 ? "" : "; fill the directory with `image-gate trusted-lists`")));
+            if (serve) {
+                // Now, then every hour: read the directory again; fetch when it is time, or while there is nothing to go on.
+                var timer = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "eu-trusted-lists");
+                    t.setDaemon(true);
+                    return t;
+                });
+                long[] hour = {0};
+                timer.scheduleWithFixedDelay(() -> {
+                    try {
+                        boolean fetch = fetchEvery > 0 && (hour[0]++ % fetchEvery == 0 || eu.valid() == 0);
+                        int now = eu.refresh(fetch);
+                        if (fetch) System.err.println("image-gate: EU trusted lists fetched, " + now + " in use");
+                    } catch (RuntimeException e) {
+                        System.err.println("image-gate: reloading the EU trusted lists failed: " + e.getMessage());
+                    }
+                }, fetchEvery > 0 ? 0 : 1, 1, TimeUnit.HOURS);
+            }
+        }
 
         if (serve) {
             gate.logDecisions = true;
@@ -82,10 +123,11 @@ public class Main {
             if (d.policy() != null) line("policy", d.policy());
             if (s != null) {
                 line("seal", s.algorithm());
-                line("sealed by", s.sealer() + (s.pinnedCertificate() ? " · pinned certificate" : ""));
+                line("sealed by", s.sealer() + (s.level() == null ? "" : " · " + s.level() + " (EU trusted lists)")
+                    + (s.pinnedCertificate() ? " · pinned certificate" : ""));
                 if (s.sealedAt() != null)
-                    line("time", Gate.utc(s.sealedAt()) + " · " + (s.qualifiedTimestamp() ? "qualified timestamp, TSA on the EU trusted list"
-                        : "timestamp by " + s.tsa() + " (pinned, not qualified)"));
+                    line("time", Gate.utc(s.sealedAt()) + " · " + (s.qualifiedTimestamp() ? "qualified timestamp by " + s.tsa() + " (EU trusted lists)"
+                        : "timestamp by " + s.tsa() + " (pinned)"));
                 if (s.revokedAt() != null) line("revocation", "certificate revoked " + Gate.utc(s.revokedAt()));
                 if (s.postQuantum() != null && s.postQuantumFailure() == null)
                     line("post-quantum", "ML-DSA signature by " + s.postQuantum() + " verified (pinned certificate; checked outside EU DSS)");

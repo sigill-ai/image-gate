@@ -65,6 +65,9 @@ public record Policy(String mode, Map<String, String> registries, List<Rule> pol
             if (r.mode != null) oneOf(at + "mode", r.mode, "enforce", "audit");
             if (r.onIndeterminate != null) oneOf(at + "onIndeterminate", r.onIndeterminate, "deny", "allow");
             oneOf(at + "seal.trust", r.trust(), "pinned", "eu-trusted-list");
+            // The EU lists vouch for every organisation with a qualified certificate, so the rule has to name one.
+            if ("eu-trusted-list".equals(r.trust()) && (r.seal.organizationIdentifier() == null || r.seal.organizationIdentifier().isBlank()))
+                throw new IllegalArgumentException(at + "`seal.trust: eu-trusted-list` needs `seal.organizationIdentifier`");
             try { r.sealedBefore(); }
             catch (RuntimeException e) { throw new IllegalArgumentException(at + "timestamp.sealedBefore is not an ISO-8601 instant"); }
         }
