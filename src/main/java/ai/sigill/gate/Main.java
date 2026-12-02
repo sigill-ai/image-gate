@@ -65,8 +65,12 @@ public class Main {
         if (cmd.equals("trusted-lists") && images.size() == 1) {
             TrustedLists eu = new TrustedLists(Path.of(images.get(0)), false);
             int lists = eu.refresh(true);
-            System.out.println("Fetched into " + images.get(0) + ": " + eu.status() + ".");
-            return lists > 0 ? 0 : 1;
+            // What is on disk afterwards may be older than this run: say what could not be downloaded, and do not
+            // call a directory fresh whose list of lists is not.
+            boolean stale = eu.notFetched().contains("the list of lists");
+            if (!eu.notFetched().isEmpty()) System.out.println("Could not download: " + String.join(", ", eu.notFetched()) + ".");
+            System.out.println((stale ? "Not fetched; " : "Fetched; ") + images.get(0) + " now holds: " + eu.status() + ".");
+            return lists > 0 && !stale ? 0 : 1;
         }
         Path report = path(opt, "report");
         boolean serve = cmd.equals("serve");
@@ -98,7 +102,10 @@ public class Main {
                 String[] said = {eu.status()};
                 timer.scheduleWithFixedDelay(() -> {
                     try {
-                        eu.refresh(fetchEvery > 0 && (++hour[0] % fetchEvery == 0 || eu.valid() == 0));
+                        boolean fetch = fetchEvery > 0 && (++hour[0] % fetchEvery == 0 || eu.valid() == 0);
+                        eu.refresh(fetch);
+                        if (fetch && !eu.notFetched().isEmpty())
+                            System.err.println("image-gate: could not download: " + String.join(", ", eu.notFetched()));
                         String now = eu.status();   // a list that expired or went missing must not pass unnoticed
                         if (!now.equals(said[0])) System.err.println("image-gate: " + (said[0] = now));
                     } catch (Throwable e) {   // also an Error: an exception that escapes would end the schedule for good

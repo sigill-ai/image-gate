@@ -108,7 +108,8 @@ policies:
   fetches none.
 - **Offline.** The gate reads the directory and never the network, unless you start it with
   `--eu-trusted-lists-refresh HOURS`. Fill the directory where there is a network path and carry it to the site,
-  like the images. A list that cannot be fetched stays in use from its last good copy until that expires.
+  like the images. A list that cannot be downloaded stays in use from its last good copy until that expires;
+  `image-gate trusted-lists` says which ones it could not download, and fails when that is the list of lists.
 - A hybrid seal still needs its post-quantum certificate pinned: no trusted list covers those yet.
 
 ### Verify image-gate itself

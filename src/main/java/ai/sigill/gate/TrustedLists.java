@@ -55,6 +55,7 @@ final class TrustedLists {
     private final boolean acceptExpired;
     private final CommonTrustedCertificateSource signers = new CommonTrustedCertificateSource();
     private volatile TrustedListsCertificateSource source = new TrustedListsCertificateSource();
+    private volatile List<String> notFetched = List.of();
 
     /** @param acceptExpired tests only: keep lists whose next update has passed (a fixture cannot be refreshed) */
     TrustedLists(Path dir, boolean acceptExpired) throws IOException {
@@ -108,17 +109,39 @@ final class TrustedLists {
         // flight never sees the lists half-loaded. (A DSS job only hands a source what changed since its last run,
         // so a job cannot be kept and pointed at a new source.)
         TrustedListsCertificateSource fresh = new TrustedListsCertificateSource();
-        ExecutorService pool = Executors.newFixedThreadPool(Math.max(2, Runtime.getRuntime().availableProcessors()));
+        // Up to four lists at a time: more buys little time and costs memory on a node with many CPUs.
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors())));
         try {
             // A fetch only brings the directory up to date. What is then in use is always read back from the
-            // directory, so a list that could not be fetched this time stays in use from its last good copy.
-            if (online) job(new TrustedListsCertificateSource(), pool).onlineRefresh();
+            // directory, so a list that could not be downloaded this time stays in use from its last good copy.
+            if (online) {
+                TrustedListsCertificateSource fetched = new TrustedListsCertificateSource();
+                job(fetched, pool).onlineRefresh();
+                List<String> failed = new ArrayList<>();
+                for (LOTLInfo lotl : fetched.getSummary().getLOTLInfos()) {
+                    if (notDownloaded(lotl)) failed.add("the list of lists");
+                    for (TLInfo tl : lotl.getTLInfos()) if (notDownloaded(tl)) failed.add(name(tl));
+                }
+                notFetched = failed;
+            }
             job(fresh, pool).offlineRefresh();
         } finally {
             pool.shutdown();
         }
         source = fresh;
         return valid();
+    }
+
+    /** What the last fetch could not download; "the list of lists" first when that one failed. Empty before any fetch. */
+    List<String> notFetched() { return notFetched; }
+
+    private static boolean notDownloaded(TLInfo list) {
+        return list.getDownloadCacheInfo() == null || list.getDownloadCacheInfo().isError();
+    }
+
+    private static String name(TLInfo list) {
+        var parsed = list.getParsingCacheInfo();
+        return parsed != null && parsed.getTerritory() != null ? parsed.getTerritory() : list.getUrl();
     }
 
     /** National lists whose signature verified, under a list of lists whose signature verified. */
@@ -138,17 +161,21 @@ final class TrustedLists {
         int n = 0;
         for (LOTLInfo lotl : source.getSummary().getLOTLInfos()) {
             if (!ok(lotl)) return "0 EU trusted lists in use: the list of lists is missing or its signature does not verify";
+            if (expiresBefore(lotl, inAWeek)) soon.add("the list of lists");
             for (TLInfo tl : lotl.getTLInfos()) {
-                var parsed = tl.getParsingCacheInfo();
-                String name = parsed != null && parsed.getTerritory() != null ? parsed.getTerritory() : tl.getUrl();
-                if (!ok(tl)) { out.add(name); continue; }
+                if (!ok(tl)) { out.add(name(tl)); continue; }
                 n++;
-                if (parsed != null && parsed.getNextUpdateDate() != null && parsed.getNextUpdateDate().toInstant().isBefore(inAWeek)) soon.add(name);
+                if (expiresBefore(tl, inAWeek)) soon.add(name(tl));
             }
         }
         return n + " EU trusted lists in use"
             + (out.isEmpty() ? "" : "; left out (missing, unreadable, bad signature or expired): " + String.join(", ", out))
             + (soon.isEmpty() ? "" : "; expiring within a week: " + String.join(", ", soon));
+    }
+
+    private static boolean expiresBefore(TLInfo list, Instant when) {
+        var parsed = list.getParsingCacheInfo();
+        return parsed != null && parsed.getNextUpdateDate() != null && parsed.getNextUpdateDate().toInstant().isBefore(when);
     }
 
     private static boolean ok(TLInfo list) {
