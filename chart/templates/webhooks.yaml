@@ -1,0 +1,93 @@
+{{- /* The webhook's serving certificate: made once, then reused on upgrade so the API server's CA bundle and the
+       pods' certificate never disagree. */ -}}
+{{- $name := .Release.Name -}}
+{{- $host := printf "%s.%s.svc" $name .Release.Namespace -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (printf "%s-tls" $name) -}}
+{{- $ca := "" -}}{{- $crt := "" -}}{{- $key := "" -}}
+{{- if $existing -}}
+{{- $ca = index $existing.data "ca.crt" -}}{{- $crt = index $existing.data "tls.crt" -}}{{- $key = index $existing.data "tls.key" -}}
+{{- else -}}
+{{- $authority := genCA (printf "%s-ca" $name) 3650 -}}
+{{- $cert := genSignedCert $host nil (list $host) 3650 $authority -}}
+{{- $ca = b64enc $authority.Cert -}}{{- $crt = b64enc $cert.Cert -}}{{- $key = b64enc $cert.Key -}}
+{{- end -}}
+{{- $exempt := concat (list .Release.Namespace) .Values.namespaces.exempt | uniq -}}
+{{- define "image-gate.namespaceSelector" -}}
+matchExpressions:
+  - {key: kubernetes.io/metadata.name, operator: NotIn, values: {{ toJson .exempt }}}
+{{- with .labels }}
+matchLabels: {{ toJson . }}
+{{- end }}
+{{- end -}}
+{{- $selector := include "image-gate.namespaceSelector" (dict "exempt" $exempt "labels" .Values.namespaces.matchLabels) -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}-tls
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $ca }}
+  tls.crt: {{ $crt }}
+  tls.key: {{ $key }}
+---
+# Pods: check every image and pin tags to the checked digest before the kubelet pulls.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}
+webhooks:
+  - name: gate.sigill.ai
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: {{ .Values.failurePolicy }}
+    timeoutSeconds: {{ .Values.timeoutSeconds }}
+    reinvocationPolicy: IfNeeded
+    clientConfig:
+      caBundle: {{ $ca }}
+      service: {name: {{ $name }}, namespace: {{ .Release.Namespace }}, path: /mutate}
+    namespaceSelector:
+      {{- $selector | nindent 6 }}
+    rules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods]}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}
+webhooks:
+  # Pods, after every mutating webhook has had its say. Updates count only when an image changed, so a gate
+  # outage never blocks label, annotation or finalizer updates on running pods.
+  - name: gate.sigill.ai
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: {{ .Values.failurePolicy }}
+    timeoutSeconds: {{ .Values.timeoutSeconds }}
+    clientConfig:
+      caBundle: {{ $ca }}
+      service: {name: {{ $name }}, namespace: {{ .Release.Namespace }}, path: /validate}
+    namespaceSelector:
+      {{- $selector | nindent 6 }}
+    rules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, pods/ephemeralcontainers]}
+    matchConditions:
+      - name: images-changed
+        expression: >-
+          request.operation != 'UPDATE' || request.subResource == 'ephemeralcontainers' ||
+          object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image) ||
+          (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []) !=
+          (has(oldObject.spec.initContainers) ? oldObject.spec.initContainers.map(c, c.image) : [])
+  # Workload objects: refuse `kubectl apply` up front instead of failing later, pod by pod. Not mutated —
+  # pinning a Deployment's template would make GitOps tools see drift; the pods are pinned instead.
+  - name: workloads.gate.sigill.ai
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: {{ .Values.failurePolicy }}
+    timeoutSeconds: {{ .Values.timeoutSeconds }}
+    clientConfig:
+      caBundle: {{ $ca }}
+      service: {name: {{ $name }}, namespace: {{ .Release.Namespace }}, path: /validate}
+    namespaceSelector:
+      {{- $selector | nindent 6 }}
+    rules:
+      - {apiGroups: [apps], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [deployments, statefulsets, daemonsets, replicasets]}
+      - {apiGroups: [batch], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [jobs, cronjobs]}

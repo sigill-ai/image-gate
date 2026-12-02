@@ -1,0 +1,97 @@
+# Publishing a GitHub release builds the image and the chart, pushes both to GHCR, and seals both with Sigill —
+# the way this gate expects images to be sealed. The seals sit next to the image and the chart as OCI referrers,
+# and on the GitHub release.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/sigill-ai/image-gate
+  CHARTS: ghcr.io/sigill-ai/charts
+  SEAL_TYPE: application/vnd.sigill.seal.cades.v1
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write    # attach the seals to the release
+      packages: write    # push the image, the chart and their seals
+      id-token: write    # the job's identity towards Sigill; no secret is stored
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Version from the tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$version" = "$(sed -n 's/^version: //p' chart/Chart.yaml)" ] || { echo "tag $GITHUB_REF_NAME does not match chart/Chart.yaml"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -B test
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: image
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
+      - run: oras login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}"
+
+      - name: Chart, pinned to the image digest
+        id: chart
+        run: |
+          sed -i "s|^  digest: \"\".*|  digest: \"${{ steps.image.outputs.digest }}\"|" chart/values.yaml
+          grep -q "${{ steps.image.outputs.digest }}" chart/values.yaml
+          helm package chart --version "$VERSION" --app-version "$VERSION"
+          helm registry login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}"
+          helm push "image-gate-$VERSION.tgz" "oci://$CHARTS" 2>&1 | tee push.log
+          echo "digest=$(sed -n 's/^Digest: //p' push.log)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the manifests the digests are made from
+        run: |
+          mkdir seal
+          oras manifest fetch "$IMAGE@${{ steps.image.outputs.digest }}" > seal/image-gate.manifest.json
+          oras manifest fetch "$CHARTS/image-gate@${{ steps.chart.outputs.digest }}" > seal/image-gate-chart.manifest.json
+
+      - uses: sigill-ai/evidence-action@29c7582a2072557734f1d566abeaf292462ce46b # v1.1.0
+        with:
+          files: seal/*.json
+          mode: seal
+          pqc: true
+          qualified: true
+          attach-to-release: true
+
+      - name: Attach the seals next to the image and the chart
+        run: |
+          cd seal
+          oras attach --artifact-type "$SEAL_TYPE" "$IMAGE@${{ steps.image.outputs.digest }}" image-gate.manifest.json.p7s:application/pkcs7-signature
+          oras attach --artifact-type "$SEAL_TYPE" "$CHARTS/image-gate@${{ steps.chart.outputs.digest }}" image-gate-chart.manifest.json.p7s:application/pkcs7-signature
+
+      - name: Summary
+        run: |
+          {
+            echo "| | Reference |"; echo "|---|---|"
+            echo "| Image | \`$IMAGE:$VERSION@${{ steps.image.outputs.digest }}\` |"
+            echo "| Chart | \`oci://$CHARTS/image-gate\` $VERSION, \`${{ steps.chart.outputs.digest }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

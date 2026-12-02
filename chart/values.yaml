@@ -1,0 +1,43 @@
+image:
+  repository: ghcr.io/sigill-ai/image-gate
+  tag: ""          # default: the chart's appVersion
+  digest: ""       # sha256:… — pin the gate's own image; it runs in a namespace the gate does not check
+  pullPolicy: IfNotPresent
+
+replicas: 2
+
+# The policy file, verbatim (see README). Edits reach the running gate without a restart.
+policy: |
+  mode: enforce
+  policies:
+    - name: everything
+      images: ['*']
+      action: deny
+
+# Pinned trust material: the name of a ConfigMap in the release namespace whose files are *.pem|*.crt|*.cer
+# (trust anchors: seal certificates, CAs, TSA certificates) and *.crl (revocation data).
+#   kubectl -n <namespace> create configmap image-gate-trust --from-file=trust/
+trustConfigMap: image-gate-trust
+
+# Registry credentials for the gate: the name of a kubernetes.io/dockerconfigjson Secret. Empty = anonymous.
+dockerConfigSecret: ""
+
+# Which namespaces are gated at all. The gate's own namespace is always exempt.
+namespaces:
+  exempt: [kube-system]
+  # Opt-in rollout: when set, only namespaces carrying these labels are gated,
+  # e.g. {gate.sigill.ai/enforce: "true"}. Finer scoping (namespace globs, pod names, pod labels) is policy.
+  matchLabels: {}
+
+failurePolicy: Fail      # gate down = no new pods in gated namespaces; hence two replicas and a disruption budget
+timeoutSeconds: 10
+
+# Offline by construction: restrict what the gate's namespace may reach. When enabled, DNS is always allowed and
+# `egress` lists everything else (NetworkPolicy egress rules) — normally just the registry.
+networkPolicy:
+  enabled: false
+  egress: []
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 512Mi}

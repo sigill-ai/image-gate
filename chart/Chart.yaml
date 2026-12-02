@@ -1,0 +1,7 @@
+apiVersion: v2
+name: image-gate
+description: Admission webhook that only lets container images run when they carry a valid eIDAS seal (EU DSS). Never calls Sigill.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0"   # webhook matchConditions

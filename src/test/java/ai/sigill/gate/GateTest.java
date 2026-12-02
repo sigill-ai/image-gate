@@ -1,0 +1,419 @@
+package ai.sigill.gate;
+
+import ai.sigill.gate.Gate.Decision;
+import ai.sigill.gate.Gate.Verdict;
+import ai.sigill.gate.Policy.Workload;
+import ai.sigill.gate.TestPki.Entity;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * The gate against a fake registry and a throwaway PKI: every way a seal can be right or wrong, and every
+ * way a policy can be scoped. Seals are made by DSS in the shape Sigill returns (detached CAdES over the digest).
+ */
+class GateTest {
+    static final String ACME_ID = "NTRNO-999999999";
+    static final Instant NOW = Instant.now();
+    static final Instant TWO_DAYS_AGO = NOW.minus(Duration.ofDays(2)), YESTERDAY = NOW.minus(Duration.ofDays(1)), AN_HOUR_AGO = NOW.minus(Duration.ofHours(1));
+
+    @TempDir static Path tmp;
+    static FakeRegistry registry;
+    static TestPki pki, strangerPki;
+    static Entity acme, other, tsa, stranger, strangerTsa;
+    static SealVerifier pinnedCerts, pinnedCa, pinnedCaWithCrl;
+    static String repo;
+
+    @BeforeAll
+    static void setUp() throws Exception {
+        registry = new FakeRegistry();
+        repo = registry.host() + "/acme/payments-api";
+        pki = new TestPki("Test CA");
+        acme = pki.sealCertificate("Acme AS", ACME_ID);
+        other = pki.sealCertificate("Other AS", "NTRNO-111111111");
+        tsa = pki.tsa();
+        strangerPki = new TestPki("Stranger CA");
+        stranger = strangerPki.sealCertificate("Acme AS", ACME_ID);   // claims to be Acme, from a CA nobody pinned
+        strangerTsa = strangerPki.tsa();
+
+        // Trust set 1: the seal certificates and the TSA certificate themselves are pinned.
+        Path certs = Files.createDirectory(tmp.resolve("pinned-certs"));
+        TestPki.writePem(certs.resolve("acme.pem"), acme.cert());
+        TestPki.writePem(certs.resolve("other.pem"), other.cert());
+        TestPki.writePem(certs.resolve("tsa.pem"), tsa.cert());
+        pinnedCerts = new SealVerifier(certs);
+        // Trust set 2: only the CA is pinned, and there is no revocation data.
+        Path ca = Files.createDirectory(tmp.resolve("pinned-ca"));
+        TestPki.writePem(ca.resolve("ca.pem"), pki.ca.cert());
+        TestPki.writePem(ca.resolve("tsa.pem"), tsa.cert());
+        pinnedCa = new SealVerifier(ca);
+        // Trust set 3: the CA plus a CRL saying Acme's certificate was revoked yesterday.
+        Path crl = Files.createDirectory(tmp.resolve("pinned-ca-crl"));
+        TestPki.writePem(crl.resolve("ca.pem"), pki.ca.cert());
+        TestPki.writePem(crl.resolve("tsa.pem"), tsa.cert());
+        Files.write(crl.resolve("ca.crl"), pki.crl(Map.of(acme.cert(), YESTERDAY)));
+        pinnedCaWithCrl = new SealVerifier(crl);
+    }
+
+    @AfterAll static void tearDown() { registry.close(); }
+
+    static final String ACME_POLICY = """
+        policies:
+          - name: acme-production
+            images: ['*/acme/*']
+            seal:
+              organizationIdentifier: NTRNO-999999999
+        """;
+
+    static Gate gate(String policyYaml, SealVerifier trust) throws Exception {
+        return new Gate(Policy.parse(policyYaml), registry.client(), trust);
+    }
+
+    /** Pushes a fresh image under a unique tag and returns its digest. */
+    static String push(String tag) { return registry.push("acme/payments-api", tag, tag + System.nanoTime()); }
+
+    static void attach(String digest, byte[] seal) { registry.attach("acme/payments-api", digest, seal); }
+
+    // ── a seal can be right ─────────────────────────────────────────────────────────────────────────────────
+
+    @Test void sealedImageIsAllowedAndPinnedToItsDigest() throws Exception {
+        String digest = push("v1");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        Decision d = gate(ACME_POLICY, pinnedCerts).decide(repo + ":v1", Workload.NONE);
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+        assertTrue(d.allowed());
+        assertEquals(repo + ":v1@" + digest, d.pinned());
+        assertEquals("Acme AS", d.seal().organization());
+        assertEquals(AN_HOUR_AGO.getEpochSecond(), d.seal().sealedAt().getEpochSecond());
+        assertTrue(d.seal().etsiReport().contains("ValidationReport"), "an ETSI TS 119 102-2 report backs the decision");
+    }
+
+    @Test void certificatesInASealCanBeListedForPinning() throws Exception {
+        var found = SealVerifier.signers(TestPki.seal(acme, "sha256:" + "a".repeat(64), tsa, AN_HOUR_AGO));
+        assertEquals(java.util.List.of("seal", "tsa"), found.stream().map(SealVerifier.Signer::role).toList());
+        assertArrayEquals(acme.cert().getEncoded(), found.get(0).der());
+        assertArrayEquals(tsa.cert().getEncoded(), found.get(1).der());
+    }
+
+    @Test void sealIsFoundThroughTheTagFallbackWhenTheRegistryHasNoReferrersApi() throws Exception {
+        String digest = push("fallback");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        registry.referrersApi = false;
+        try {
+            assertEquals(Verdict.PASS, gate(ACME_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE).verdict());
+        } finally {
+            registry.referrersApi = true;
+        }
+    }
+
+    @Test void aSecondValidSealIsEnoughWhenTheFirstIsJunk() throws Exception {
+        String digest = push("two-seals");
+        attach(digest, "not a signature".getBytes());
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        assertEquals(Verdict.PASS, gate(ACME_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE).verdict());
+    }
+
+    // ── a seal can be wrong (the attacks the gate claims to stop) ───────────────────────────────────────────
+
+    @Test void imageWithoutSealIsDenied() throws Exception {
+        push("unsealed");
+        Decision d = gate(ACME_POLICY, pinnedCerts).decide(repo + ":unsealed", Workload.NONE);
+        assertDenied(d, "No seal found for this image.");
+        assertTrue(d.reason().contains("requires a seal by organisation " + ACME_ID), d.reason());
+    }
+
+    @Test void tagMovedToAnotherImageIsDenied() throws Exception {
+        String sealed = push("release");
+        attach(sealed, TestPki.seal(acme, sealed, tsa, AN_HOUR_AGO));
+        Gate gate = gate(ACME_POLICY, pinnedCerts);
+        assertEquals(Verdict.PASS, gate.decide(repo + ":release", Workload.NONE).verdict());
+        String swapped = push("release");   // same tag, different image, no seal
+        Decision d = gate.decide(repo + ":release", Workload.NONE);
+        assertDenied(d, "No seal found");
+        assertTrue(d.pinned().endsWith(swapped));
+    }
+
+    @Test void sealCopiedFromAnotherImageIsDenied() throws Exception {
+        String sealed = push("genuine"), target = push("impostor");
+        attach(target, TestPki.seal(acme, sealed, tsa, AN_HOUR_AGO));
+        assertDenied(gate(ACME_POLICY, pinnedCerts).decide(repo + "@" + target, Workload.NONE), "does not cover this image digest");
+    }
+
+    @Test void validSealFromAnotherOrganisationIsDenied() throws Exception {
+        String digest = push("other-org");
+        attach(digest, TestPki.seal(other, digest, tsa, AN_HOUR_AGO));
+        assertDenied(gate(ACME_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE),
+            "Sealed by Other AS (NTRNO-111111111), not by the expected organisation " + ACME_ID);
+    }
+
+    @Test void sealFromAnUntrustedCertificateIsDeniedEvenWhenIndeterminateIsAllowed() throws Exception {
+        String digest = push("stranger");
+        attach(digest, TestPki.seal(stranger, digest, tsa, AN_HOUR_AGO));
+        Decision d = gate(ACME_POLICY + "    onIndeterminate: allow\n", pinnedCerts).decide(repo + "@" + digest, Workload.NONE);
+        assertDenied(d, "whose certificate this gate does not trust");
+    }
+
+    @Test void sealWithoutTimestampIsDenied() throws Exception {
+        String digest = push("no-timestamp");
+        attach(digest, TestPki.seal(acme, digest, null, AN_HOUR_AGO));
+        assertDenied(gate(ACME_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE), "no timestamp this gate trusts");
+    }
+
+    @Test void timestampFromAnUntrustedTsaDoesNotProveTheTime() throws Exception {
+        String digest = push("stranger-tsa");
+        attach(digest, TestPki.seal(acme, digest, strangerTsa, TWO_DAYS_AGO));   // "backdated" by a TSA of the attacker's
+        assertDenied(gate(ACME_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE), "no timestamp this gate trusts");
+    }
+
+    // ── the timestamp is what the decision rests on ─────────────────────────────────────────────────────────
+
+    @Test void sealedBeforeRevocationIsStillAllowed() throws Exception {
+        String digest = push("before-revocation");
+        attach(digest, TestPki.seal(acme, digest, tsa, TWO_DAYS_AGO));
+        Decision d = gate(ACME_POLICY, pinnedCaWithCrl).decide(repo + "@" + digest, Workload.NONE);
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+    }
+
+    @Test void sealedAfterRevocationIsDeniedEvenWhenIndeterminateIsAllowed() throws Exception {
+        String digest = push("after-revocation");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        Decision d = gate(ACME_POLICY + "    onIndeterminate: allow\n", pinnedCaWithCrl).decide(repo + "@" + digest, Workload.NONE);
+        assertDenied(d, "after the certificate was revoked");
+    }
+
+    /** Pinning a seal certificate is a statement of trust in that certificate: a CRL does not override it. */
+    @Test void pinnedSealCertificateIsNotCheckedForRevocation() throws Exception {
+        Path dir = Files.createDirectory(tmp.resolve("pinned-cert-and-crl"));
+        TestPki.writePem(dir.resolve("acme.pem"), acme.cert());
+        TestPki.writePem(dir.resolve("ca.pem"), pki.ca.cert());
+        TestPki.writePem(dir.resolve("tsa.pem"), tsa.cert());
+        Files.write(dir.resolve("ca.crl"), pki.crl(Map.of(acme.cert(), YESTERDAY)));
+        String digest = push("pinned-but-revoked");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        Decision d = gate(ACME_POLICY, new SealVerifier(dir)).decide(repo + "@" + digest, Workload.NONE);
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+    }
+
+    @Test void unknownRevocationStatusIsIndeterminateAndDeniedByDefault() throws Exception {
+        String digest = push("status-unknown");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        Decision d = gate(ACME_POLICY, pinnedCa).decide(repo + "@" + digest, Workload.NONE);
+        assertEquals(Verdict.INDETERMINATE, d.verdict(), d.reason());
+        assertFalse(d.allowed());
+
+        Decision lenient = gate(ACME_POLICY + "    onIndeterminate: allow\n", pinnedCa).decide(repo + "@" + digest, Workload.NONE);
+        assertTrue(lenient.allowed());
+        assertEquals(Verdict.INDETERMINATE, lenient.verdict(), "allowed, but never reported as valid");
+    }
+
+    /**
+     * After the seal certificate expires, a seal made while it was valid passes only if the gate still has proof the
+     * certificate was good then: the certificate itself is pinned, or revocation data from before the expiry exists.
+     * A CA usually drops expired certificates from its CRL, so a CRL issued afterwards proves nothing.
+     */
+    @Test void sealMadeWhileTheCertificateWasValidAfterItExpires() throws Exception {
+        Entity expired = pki.sealCertificate("Acme AS", ACME_ID, YESTERDAY);
+        String digest = push("expired-cert");
+        attach(digest, TestPki.seal(expired, digest, tsa, TWO_DAYS_AGO));
+
+        // The expired seal certificate itself is pinned.
+        Path pinned = Files.createDirectory(tmp.resolve("expired-pinned"));
+        TestPki.writePem(pinned.resolve("seal.pem"), expired.cert());
+        TestPki.writePem(pinned.resolve("tsa.pem"), tsa.cert());
+        Decision leaf = gate(ACME_POLICY, new SealVerifier(pinned)).decide(repo + "@" + digest, Workload.NONE);
+        assertEquals(Verdict.PASS, leaf.verdict(), leaf.reason());
+
+        // The CA is pinned, with a CRL issued while the certificate was still valid (after sealing, before expiry).
+        Path fresh = Files.createDirectory(tmp.resolve("expired-ca-crl-then"));
+        TestPki.writePem(fresh.resolve("ca.pem"), pki.ca.cert());
+        TestPki.writePem(fresh.resolve("tsa.pem"), tsa.cert());
+        Files.write(fresh.resolve("ca.crl"), pki.crl(Map.of(), NOW.minus(Duration.ofHours(36))));
+        Decision then = gate(ACME_POLICY, new SealVerifier(fresh)).decide(repo + "@" + digest, Workload.NONE);
+        assertEquals(Verdict.PASS, then.verdict(), then.reason());
+
+        // The CA is pinned, with only a CRL issued after the certificate expired.
+        Path late = Files.createDirectory(tmp.resolve("expired-ca-crl-now"));
+        TestPki.writePem(late.resolve("ca.pem"), pki.ca.cert());
+        TestPki.writePem(late.resolve("tsa.pem"), tsa.cert());
+        Files.write(late.resolve("ca.crl"), pki.crl(Map.of()));
+        Decision now = gate(ACME_POLICY, new SealVerifier(late)).decide(repo + "@" + digest, Workload.NONE);
+        assertEquals(Verdict.INDETERMINATE, now.verdict(), now.reason());
+        assertFalse(now.allowed());
+    }
+
+    @Test void sealedBeforeShutsOutEverythingSealedAfterAnIncident() throws Exception {
+        String early = push("early"), late = push("late");
+        attach(early, TestPki.seal(acme, early, tsa, TWO_DAYS_AGO));
+        attach(late, TestPki.seal(acme, late, tsa, AN_HOUR_AGO));
+        Gate gate = gate(ACME_POLICY + "    timestamp:\n      sealedBefore: " + YESTERDAY + "\n", pinnedCerts);
+        assertEquals(Verdict.PASS, gate.decide(repo + "@" + early, Workload.NONE).verdict());
+        assertDenied(gate.decide(repo + "@" + late, Workload.NONE), "only accepts seals made before");
+    }
+
+    @Test void pinnedTsaIsNotAQualifiedTimestamp() throws Exception {
+        String digest = push("not-qualified");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
+        assertDenied(gate(ACME_POLICY + "    timestamp:\n      qualified: true\n", pinnedCerts).decide(repo + "@" + digest, Workload.NONE),
+            "timestamp that is not qualified");
+    }
+
+    // ── hybrid seals: a classic and a post-quantum signature over the same image ───────────────────────────
+
+    /**
+     * src/test/resources/hybrid is a real hybrid seal made by a Sigill development instance over a small image
+     * manifest: an RSA-PSS signer with a timestamp (judged by DSS) and an ML-DSA-87 signer (RFC 9882, checked here).
+     * It also keeps the gate honest against Sigill's real output, not only against seals DSS made in these tests.
+     */
+    static Decision hybrid(boolean pinPostQuantumCertificate, String name) throws Exception {
+        Path fixture = Path.of(GateTest.class.getResource("/hybrid/manifest.json").toURI()).getParent();
+        Path trust = Files.createDirectory(tmp.resolve(name));
+        Files.copy(fixture.resolve("trust/seal.pem"), trust.resolve("seal.pem"));
+        Files.copy(fixture.resolve("trust/tsa.pem"), trust.resolve("tsa.pem"));
+        if (pinPostQuantumCertificate) Files.copy(fixture.resolve("pqc.pem"), trust.resolve("pqc.pem"));
+        String digest = registry.push("acme/hybrid", name, Files.readAllBytes(fixture.resolve("manifest.json")));
+        registry.attach("acme/hybrid", digest, Files.readAllBytes(fixture.resolve("manifest.json.p7s")));
+        Policy policy = Policy.parse("policies:\n  - {name: hybrid, images: ['*'], seal: {organization: Acme AS}}\n");
+        return new Gate(policy, registry.client(), new SealVerifier(trust)).decide(registry.host() + "/acme/hybrid:" + name, Workload.NONE);
+    }
+
+    @Test void hybridSealPassesWhenBothSignaturesHold() throws Exception {
+        Decision d = hybrid(true, "hybrid-pinned");
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+        assertEquals("Sigill Platform PQC Seal", d.seal().postQuantum());
+        assertTrue(d.reason().contains("post-quantum signature by Sigill Platform PQC Seal verified"), d.reason());
+    }
+
+    @Test void hybridSealIsRefusedWhenItsPostQuantumCertificateIsNotPinned() throws Exception {
+        assertDenied(hybrid(false, "hybrid-unpinned"), "post-quantum signature by Sigill Platform PQC Seal, whose certificate this gate does not trust");
+    }
+
+    @Test void certificatesOfAHybridSealIncludeThePostQuantumSigner() throws Exception {
+        var found = SealVerifier.signers(GateTest.class.getResourceAsStream("/hybrid/manifest.json.p7s").readAllBytes());
+        assertEquals(java.util.List.of("seal", "tsa", "pqc"), found.stream().map(SealVerifier.Signer::role).toList());
+    }
+
+    // ── policy: down to the namespace and the pod ───────────────────────────────────────────────────────────
+
+    static final String SCOPED = """
+        policies:
+          - name: batch-may-run-anything
+            match:
+              namespaces: [batch-*]
+              podLabels: {tier: scratch}
+            images: ['*']
+            action: allow
+          - name: canary-audit
+            match:
+              namespaces: [prod]
+              podNames: [canary-*]
+            images: ['*/acme/*']
+            mode: audit
+            seal: {organizationIdentifier: NTRNO-999999999}
+          - name: prod
+            match:
+              namespaces: [prod]
+            images: ['*/acme/*']
+            seal: {organizationIdentifier: NTRNO-999999999}
+        """;
+
+    @Test void policyIsChosenByNamespacePodNameAndPodLabels() throws Exception {
+        Gate gate = gate(SCOPED, pinnedCerts);
+        String unsealed = repo + "@" + push("scoped");
+
+        Decision prod = gate.decide(unsealed, new Workload("prod", "payments-api-7d9f", Map.of()));
+        assertEquals("prod", prod.policy());
+        assertFalse(prod.allowed());
+
+        Decision canary = gate.decide(unsealed, new Workload("prod", "canary-payments-", Map.of()));
+        assertEquals("canary-audit", canary.policy());
+        assertTrue(canary.allowed() && canary.audit(), "audit mode reports the failure and lets the pod in");
+        assertEquals(Verdict.FAIL, canary.verdict());
+
+        Decision scratch = gate.decide(unsealed, new Workload("batch-eu", "job-1", Map.of("tier", "scratch")));
+        assertEquals(Verdict.NOT_CHECKED, scratch.verdict());
+        assertTrue(scratch.allowed());
+
+        // Same namespace, without the label: no rule covers it, and an uncovered image is denied.
+        Decision unlabelled = gate.decide(unsealed, new Workload("batch-eu", "job-1", Map.of()));
+        assertNull(unlabelled.policy());
+        assertDenied(unlabelled, "No policy covers this image.");
+    }
+
+    @Test void policyFileRejectsTyposAndBadValues() {
+        assertThrows(Exception.class, () -> Policy.parse("policies:\n  - name: x\n    images: ['*']\n    acton: allow\n"));
+        assertThrows(IllegalArgumentException.class, () -> Policy.parse("mode: permissive\npolicies:\n  - name: x\n    images: ['*']\n"));
+        assertThrows(IllegalArgumentException.class, () -> Policy.parse("policies:\n  - name: x\n    images: ['*']\n    timestamp: {sealedBefore: yesterday}\n"));
+    }
+
+    @Test void imageReferencesAreNormalisedLikeARuntimeDoes() {
+        assertEquals("docker.io/library/nginx:latest", ImageRef.parse("nginx").toString());
+        assertEquals("docker.io/acme/api:v1", ImageRef.parse("acme/api:v1").toString());
+        assertEquals("localhost:5000/acme/api:latest", ImageRef.parse("localhost:5000/acme/api").toString());
+        ImageRef pinned = ImageRef.parse("ghcr.io/acme/api:v1@sha256:" + "a".repeat(64));
+        assertEquals("ghcr.io/acme/api", pinned.name());
+        assertEquals("sha256:" + "a".repeat(64), pinned.digest());
+        assertThrows(IllegalArgumentException.class, () -> ImageRef.parse("ghcr.io/acme/api@sha512:" + "a".repeat(128)));
+        assertThrows(IllegalArgumentException.class, () -> ImageRef.parse("ghcr.io/acme/api:v1 --privileged"));
+    }
+
+    // ── Kubernetes admission ────────────────────────────────────────────────────────────────────────────────
+
+    @Test void webhookPinsPodImagesAndRefusesAnUnsealedDeployment() throws Exception {
+        String sealed = push("k8s-sealed");
+        attach(sealed, TestPki.seal(acme, sealed, tsa, AN_HOUR_AGO));
+        push("k8s-unsealed");
+        Webhook hook = new Webhook(gate(SCOPED, pinnedCerts));
+        ObjectMapper json = new ObjectMapper();
+
+        JsonNode pod = json.readTree("""
+            {"request": {"uid": "u1", "kind": {"kind": "Pod"}, "namespace": "prod", "operation": "CREATE", "object": {
+              "metadata": {"generateName": "payments-api-7d9f-"},
+              "spec": {"initContainers": [{"name": "init", "image": "%1$s:k8s-sealed"}],
+                       "containers": [{"name": "app", "image": "%1$s:k8s-sealed"}]}}}}""".formatted(repo));
+        JsonNode resp = hook.review(pod, true).path("response");
+        assertTrue(resp.path("allowed").asBoolean(), resp.toString());
+        assertEquals("u1", resp.path("uid").asText());
+        JsonNode patch = json.readTree(Base64.getDecoder().decode(resp.path("patch").asText()));
+        assertEquals(2, patch.size());
+        assertEquals("/spec/initContainers/0/image", patch.get(1).path("path").asText());
+        assertEquals(repo + ":k8s-sealed@" + sealed, patch.get(0).path("value").asText());
+        assertFalse(hook.review(pod, false).path("response").has("patch"), "/validate never changes the object");
+
+        JsonNode deployment = json.readTree("""
+            {"request": {"uid": "u2", "kind": {"kind": "Deployment"}, "namespace": "prod", "operation": "CREATE", "object": {
+              "metadata": {"name": "payments-api"},
+              "spec": {"template": {"metadata": {"labels": {"app": "payments-api"}},
+                       "spec": {"containers": [{"name": "app", "image": "%1$s:k8s-sealed"},
+                                               {"name": "sidecar", "image": "%1$s:k8s-unsealed"}]}}}}}}""".formatted(repo));
+        resp = hook.review(deployment, false).path("response");
+        assertFalse(resp.path("allowed").asBoolean());
+        String message = resp.path("status").path("message").asText();
+        assertTrue(message.contains(":k8s-unsealed@sha256:") && message.contains("No seal found for this image."), message);
+        assertFalse(message.contains(":k8s-sealed@"), "only the refused image is named");
+
+        JsonNode canary = json.readTree("""
+            {"request": {"uid": "u3", "kind": {"kind": "Pod"}, "namespace": "prod", "operation": "CREATE", "object": {
+              "metadata": {"name": "canary-1"}, "spec": {"containers": [{"name": "app", "image": "%s:k8s-unsealed"}]}}}}""".formatted(repo));
+        resp = hook.review(canary, true).path("response");
+        assertTrue(resp.path("allowed").asBoolean());
+        assertTrue(resp.path("warnings").get(0).asText().contains("No seal found"), "audit mode surfaces as a kubectl warning");
+    }
+
+    static void assertDenied(Decision d, String reasonPart) {
+        assertFalse(d.allowed(), "expected a denial, got: " + d.reason());
+        assertEquals(Verdict.FAIL, d.verdict(), d.reason());
+        assertTrue(d.reason().contains(reasonPart), "reason was: " + d.reason());
+    }
+}
