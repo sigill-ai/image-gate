@@ -170,8 +170,8 @@ registry.example.com/acme/payments-api:v2-rc@sha256:80f8…3540
   Policy "acme-production" requires a seal by organisation NTRNO-999999999.
 ```
 
-Changes to the policy reach the running gate within about a minute, without a restart. New trust material needs
-`kubectl rollout restart`.
+Changes to the policy reach the running gate within about a minute, without a restart. Changed trust material
+(certificates, CRLs) is read at start: `kubectl rollout restart` the gate, and the recheck if you run it.
 
 ### Scoping
 
@@ -185,43 +185,48 @@ Two layers, both optional:
 
 Admission decides when a pod is created, and never again. With `recheck.enabled` a separate pod asks, every
 `recheck.minutes` (15 by default), for each running container in the gated namespaces: would the gate admit the
-image this container actually runs, under the policy and the trust it has now? It reports what would be refused,
-as a log line and as a Warning event on the pod. It stops nothing.
+image this container actually runs, under the policy it has now? It reports what would be refused, as a log line
+and as a Warning event on the pod. It stops and evicts nothing.
 
 ```
 $ kubectl -n shop-legacy describe pod old-batch
-  Warning  ImageGateRecheck  image-gate  Container old-batch runs registry.example.com/acme/payments-api@sha256:fc47…62de,
-           which the image gate would refuse now: No seal found for this image.
+  Warning  ImageGateRecheck  image-gate  The image gate would refuse container old-batch
+           (registry.example.com/acme/payments-api@sha256:fc47…62de) now: No seal found for this image.
+           Policy "acme-production" requires a seal by organisation NTRNO-999999999.
 
 $ kubectl -n image-gate logs deploy/image-gate-recheck
 {"time":"2026-12-03T09:32:58Z","recheck":"finding","namespace":"shop-legacy","pod":"old-batch","container":"old-batch",
  "image":"registry.example.com/acme/payments-api@sha256:fc47…62de","policy":"acme-production","verdict":"FAIL","audit":false,
  "reason":"No seal found for this image.\nPolicy \"acme-production\" requires a seal by organisation NTRNO-999999999."}
-{"time":"2026-12-03T09:32:58Z","recheck":"sweep","namespaces":3,"pods":6,"containers":6,"wouldRefuse":1,"wouldRefuseInAudit":1}
+{"time":"2026-12-03T09:32:58Z","recheck":"sweep","namespaces":3,"pods":6,"containers":6,"wouldRefuse":1,"wouldRefuseInAudit":0}
 ```
 
 It finds:
 
 - **Pods that never passed the gate**: started before the gate was installed, while the webhook was away, or in
   a namespace that was not gated yet.
-- **Images that no longer qualify**: the certificate was revoked, you set `sealedBefore` after an incident, the
-  seal was removed from the registry.
-- **A container that runs another image than its pod names.** The digest is the one the node reports for the
-  running container (`imageID`), compared with the digest the gate pinned at admission.
+- **Images that no longer qualify**: you set `sealedBefore` after an incident, changed the policy or the trust
+  material, or the seal was removed from the registry. A pass is remembered for an hour, so a removed seal can
+  take that long to show.
+- **A container running something the gate would not admit, whatever its pod names.** The digest judged is the
+  one the node reports for the container (`imageID`). When it differs from the digest the pod names, the finding
+  says so.
 
 What it cannot do:
 
 - **It trusts the node's report.** A node that lies about what it runs is not caught here.
 - **It does not look inside a container.** Files changed or processes started in a running container leave the
   image digest as it was. That is the job of a runtime security tool.
-- **It does not stop or evict anything.** What to do with a finding is yours to decide.
+- **It cannot check an image that was loaded onto a node instead of pulled.** The node has no registry digest
+  for it, and that is the finding.
+- **A swap to another image the gate would admit is not a finding.**
 
-The recheck is the only part with Kubernetes credentials: its service account may list namespaces and pods
-cluster-wide and create events (a ClusterRole the chart adds only when `recheck.enabled`). The webhook pods keep
-having none. With `networkPolicy.enabled` the recheck also needs a network path to the API server: an `ipBlock`
-for its address in `networkPolicy.egress` on most network plugins, or on Cilium (where an `ipBlock` never matches
-the API server) a CiliumNetworkPolicy with `toEntities: [kube-apiserver]` for the recheck pod. The same check as a
-one-off, for a pipeline or by hand: `image-gate recheck` (exit 1 when something would be refused).
+The recheck's service account may list namespaces and pods cluster-wide and create events (a ClusterRole the
+chart adds only when `recheck.enabled`). It contacts the registries that running pods name, under the same rules
+as admission, so give it the same `networkPolicy`. With `networkPolicy.enabled` it also needs a path to the API
+server: an `ipBlock` for its address in `networkPolicy.egress` on most network plugins, or on Cilium (where an
+`ipBlock` never matches the API server) a CiliumNetworkPolicy with `toEntities: [kube-apiserver]` for the recheck
+pod. As a one-off: `image-gate recheck` (exit 1 when something would be refused, 2 on an error).
 
 ## Policy
 

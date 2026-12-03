@@ -37,8 +37,8 @@ import java.util.regex.Pattern;
  * under the policy and the trust it has now?
  * <p>
  * It finds pods that never passed the gate (created before it, while it was away, in a namespace that was not gated
- * yet), images that no longer qualify (a revoked certificate, a {@code sealedBefore} limit, a removed seal), and
- * containers that run another image than their pod names. It reports and stops nothing. It reads the digest the node
+ * yet), images that no longer qualify (a {@code sealedBefore} limit, a removed seal, changed trust), and containers
+ * whose node reports another image than their pod names. It reports and stops nothing. It reads the digest the node
  * reports, so it is only as honest as the node; and it cannot see what happens inside a running container.
  */
 final class Recheck {
@@ -55,7 +55,7 @@ final class Recheck {
     }
 
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
+    private static final Pattern DIGEST = Pattern.compile("@(sha256:[0-9a-f]{64})");   // name@digest: a manifest, not an image id
     private static final String[][] LISTS = {
         {"containers", "containerStatuses"}, {"initContainers", "initContainerStatuses"},
         {"ephemeralContainers", "ephemeralContainerStatuses"}};
@@ -65,6 +65,7 @@ final class Recheck {
     private final String namespaceSelector;
     private final Set<String> exempt;
     private final boolean events;
+    private final Set<String> same = new java.util.HashSet<>();
 
     /**
      * @param namespaceSelector label selector for the gated namespaces ({@code k=v,k2=v2}); empty for all
@@ -99,7 +100,9 @@ final class Recheck {
                     Map<String, String> named = new HashMap<>();
                     for (JsonNode c : pod.path("spec").path(list[0])) named.put(c.path("name").asText(), c.path("image").asText());
                     for (JsonNode status : pod.path("status").path(list[1])) {
-                        if (!status.path("state").has("running")) continue;   // not started, or an init container that is done
+                        // Running, or between two runs of a crash loop. Not: never started, or an init container that is done.
+                        JsonNode state = status.path("state");
+                        if (!state.has("running") && !(state.has("waiting") && status.path("lastState").has("terminated"))) continue;
                         containers++;
                         String name = status.path("name").asText();
                         Finding f = check(w, meta.path("uid").asText(), name, named.getOrDefault(name, status.path("image").asText()),
@@ -114,35 +117,47 @@ final class Recheck {
         return new Result(Instant.now(), namespaces, pods, containers, findings);
     }
 
-    /** Null when the gate would admit, today, the image this container runs. */
+    /**
+     * Null when the gate would admit, today, the image this container runs. Every answer is the policy's: a rule that
+     * allows without a seal allows here too, and an audit rule's finding is an audit finding.
+     */
     private Finding check(Workload w, String uid, String container, String image, String imageId) {
-        Matcher m = DIGEST.matcher(imageId);
-        if (!m.find())
-            return finding(w, uid, container, image, null, "FAIL", false, "The node does not report which image digest this container runs.");
-        String running = m.group();
-        ImageRef ref;
+        ImageRef ref = null;
         try {
             ref = ImageRef.parse(image);
         } catch (IllegalArgumentException e) {
-            return finding(w, uid, container, image, null, "FAIL", false, e.getMessage());
+            // The gate says so itself, below.
         }
-        String subject = running;
-        if (ref.digest() != null && !ref.digest().equals(running)) {
-            // For an image built for several platforms the pod names the index, which is what a seal covers, and some
-            // runtimes report the platform's own manifest. Anything else is a container running another image than
-            // its pod names.
-            if (gate.indexContains(ref, running)) subject = ref.digest();
-            else return finding(w, uid, container, image, null, "FAIL", false,
-                "Runs " + running + ", but the pod names " + ref.digest() + ".");
+        Matcher m = DIGEST.matcher(imageId);
+        String subject = image, note = "";
+        Decision d;
+        if (ref == null) d = gate.decide(image, w);
+        else if (!m.find())
+            // A bare image id (an image loaded onto the node, not pulled) says nothing about a manifest.
+            d = gate.decideUnchecked(image, w, "The node reports no registry digest for this container, so what it runs cannot be checked.");
+        else {
+            String running = m.group(1), digest = running;
+            if (ref.digest() != null && !ref.digest().equals(running)) {
+                // A runtime may report another digest of the same image than the one the pod names: the platform's
+                // manifest for an index, or the index for a platform's manifest. Then the seal is on what the pod
+                // names. Any other digest is judged as it is, and the finding says that the two differ.
+                if (sameImage(ref, running)) digest = ref.digest();
+                else note = "\nThe node reports " + running + " for this container; the pod names " + ref.digest() + ".";
+            }
+            subject = ref.name() + "@" + digest;
+            d = gate.decide(subject, w);
         }
-        Decision d = gate.decideQuietly(ref.name() + "@" + subject, w);
         if (d.allowed() && !d.audit()) return null;
-        return finding(w, uid, container, ref.name() + "@" + subject, d.policy(), d.verdict().name(), d.audit(), d.reason());
+        return new Finding(w.namespace(), w.name(), uid, container, subject, d.policy(), d.verdict().name(), d.audit(), d.reason() + note);
     }
 
-    private static Finding finding(Workload w, String uid, String container, String image, String policy, String verdict,
-                                   boolean audit, String reason) {
-        return new Finding(w.namespace(), w.name(), uid, container, image, policy, verdict, audit, reason);
+    /** One of the two is an image index and the other one of its platform manifests. A manifest named by digest never changes, so a yes is kept. */
+    private boolean sameImage(ImageRef named, String running) {
+        String pair = named.digest() + " " + running;
+        if (same.contains(pair)) return true;
+        if (!gate.indexContains(named, running) && !gate.indexContains(ImageRef.parse(named.name() + "@" + running), named.digest())) return false;
+        if (same.size() > 10_000) same.clear();
+        return same.add(pair) || true;
     }
 
     /** One Warning event per finding; its name is fixed by what it says, so a repeat sweep does not pile them up. */
@@ -151,7 +166,7 @@ final class Recheck {
         String name = "image-gate." + Registry.sha256((f.uid() + f.container() + f.image() + f.reason()).getBytes(StandardCharsets.UTF_8)).substring(7, 23);
         ObjectNode event = JSON.createObjectNode().put("apiVersion", "v1").put("kind", "Event")
             .put("type", "Warning").put("reason", "ImageGateRecheck")
-            .put("message", truncate("Container " + f.container() + " runs " + f.image() + ", which the image gate would refuse now: " + f.reason(), 1000))
+            .put("message", truncate("The image gate would refuse container " + f.container() + " (" + f.image() + ") now: " + f.reason(), 1000))
             .put("firstTimestamp", now).put("lastTimestamp", now).put("count", 1);
         event.putObject("metadata").put("name", name).put("namespace", f.namespace());
         event.putObject("involvedObject").put("apiVersion", "v1").put("kind", "Pod").put("namespace", f.namespace())

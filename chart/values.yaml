@@ -45,15 +45,10 @@ namespaces:
   # e.g. {gate.sigill.ai/enforce: "true"}. Finer scoping (namespace globs, pod names, pod labels) is policy.
   matchLabels: {}
 
-# Looks again at what is running. Admission decides when a pod is created; with this on, a separate pod asks every
-# `minutes`, for each running container in the gated namespaces, whether the image it actually runs would be admitted
-# now, and logs what would not (with `events`, also as a Warning event on the pod). It stops nothing.
-# It finds pods that never passed the gate, images that no longer qualify (revoked certificate, sealedBefore, removed
-# seal), and containers that run another image than their pod names. It is the only part that talks to the Kubernetes
-# API: it may list namespaces and pods cluster-wide and create events. With networkPolicy.enabled it also needs a
-# network path to the API server, which the chart cannot write for you: an `ipBlock` for the API server's address in
-# networkPolicy.egress on most network plugins; on Cilium, where an ipBlock never matches the API server, a
-# CiliumNetworkPolicy with `toEntities: [kube-apiserver]` for pods labelled app.kubernetes.io/name: image-gate-recheck.
+# Looks again at what is running (README: "What is running"): a separate pod asks every `minutes` whether each
+# running container's image would be admitted now, and logs what would not (with `events`, also as a Warning event
+# on the pod). It may list namespaces and pods cluster-wide. With networkPolicy.enabled it needs a path to the API
+# server, which the chart cannot write for you; pods are labelled app.kubernetes.io/name: image-gate-recheck.
 recheck:
   enabled: false
   minutes: 15

@@ -46,8 +46,8 @@ public record Policy(String mode, Map<String, String> registries, List<Rule> pol
      */
     public record RunRule(String repository, String repositoryId, String workflow, String ref, String environment) {
         static final String ARC = "1.3.6.1.4.1.57264.1.";
-        static final String ISSUER = ARC + "8", REPOSITORY = ARC + "12", COMMIT = ARC + "13", REF = ARC + "14",
-            REPOSITORY_ID = ARC + "15", WORKFLOW = ARC + "18", RUN = ARC + "21", ENVIRONMENT = ARC + "23";
+        static final String ISSUER = ARC + "8", REPOSITORY = ARC + "12", REF = ARC + "14",
+            REPOSITORY_ID = ARC + "15", WORKFLOW = ARC + "18", ENVIRONMENT = ARC + "23";
         static final String GITHUB_ISSUER = "https://token.actions.githubusercontent.com", GITHUB = "https://github.com/";
 
         /** Null when the run a seal names fits this rule; otherwise what does not, as a sentence. */
@@ -58,7 +58,7 @@ public record Policy(String mode, Map<String, String> registries, List<Rule> pol
             if (repository != null && !(GITHUB + repository).equalsIgnoreCase(run.get(REPOSITORY)))
                 return by + ", not by repository " + repository + ".";
             if (repositoryId != null && !repositoryId.equals(run.get(REPOSITORY_ID)))
-                return by + " (repository id " + run.get(REPOSITORY_ID) + "), not by repository id " + repositoryId + ".";
+                return by + " (repository id " + run.getOrDefault(REPOSITORY_ID, "not given") + "), not by repository id " + repositoryId + ".";
             if (workflow != null && !workflow.equals(workflowFile(run)))
                 return by + ", not by workflow " + workflow + ".";
             if (ref != null && !glob(ref, run.getOrDefault(REF, "")))

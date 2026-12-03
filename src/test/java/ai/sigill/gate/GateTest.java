@@ -326,6 +326,9 @@ class GateTest {
         Map<String, String> lookalike = new java.util.LinkedHashMap<>(RELEASE_RUN);
         lookalike.put(ARC + "18", "https://github.com/acme/payments-api/.github/workflows/not-release.yml@refs/tags/v2.4.1");
         wrong.put("not by workflow release.yml.", lookalike);
+        Map<String, String> hidden = new java.util.LinkedHashMap<>(RELEASE_RUN);
+        hidden.put(ARC + "18", "https://github.com/acme/payments-api/.github/workflows/release.yml@x@refs/tags/v2.4.1");
+        wrong.put(", not by workflow release.yml.", hidden);
         int n = 0;
         for (var e : wrong.entrySet())
             assertDenied(gate.decide(repo + "@" + sealedByRun("run-wrong-" + n++, e.getValue()), Workload.NONE), e.getKey());

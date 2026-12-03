@@ -114,12 +114,42 @@ class RecheckTest {
         assertTrue(event.path("message").asText().contains("No seal found"));
     }
 
-    @Test void aContainerRunningAnotherImageThanItsPodNamesIsFound() throws Exception {
-        String named = sealed("rc-named"), running = sealed("rc-other");   // both sealed: what matters is that they differ
+    @Test void whatRunsIsJudged_NotWhatThePodNames() throws Exception {
+        String named = sealed("rc-named"), running = GateTest.push("rc-swapped-in");
         Cluster c = new Cluster().namespace("production");
         c.pod("production", "swap-1", GateTest.repo + "@" + named, GateTest.repo + "@" + running);
-        Finding f = recheck(c, GateTest.ACME_POLICY, "", false).findings().get(0);
-        assertTrue(f.reason().contains("Runs " + running) && f.reason().contains("names " + named), f.reason());
+        Finding f = recheck(c, GateTest.ACME_POLICY, "", true).findings().get(0);
+        assertEquals(GateTest.repo + "@" + running, f.image());
+        assertTrue(f.reason().contains("No seal found") && f.reason().contains("node reports " + running) && f.reason().contains("pod names " + named), f.reason());
+        assertTrue(c.events.get(0).path("message").asText().contains(running));
+        // Another digest that the gate would admit is not a finding: runtimes report other digests of the same image.
+        Cluster fine = new Cluster().namespace("production");
+        fine.pod("production", "swap-2", GateTest.repo + "@" + named, GateTest.repo + "@" + sealed("rc-other"));
+        assertEquals(List.of(), recheck(fine, GateTest.ACME_POLICY, "", false).findings());
+    }
+
+    static final String ALLOW_ANYTHING = "policies:\n  - name: anything\n    images: ['*']\n    action: allow\n";
+
+    @Test void aRuleThatAllowsWithoutASealAllowsHereToo() throws Exception {
+        Cluster c = new Cluster().namespace("dev");
+        c.pod("dev", "a", GateTest.repo + "@" + sealed("rc-allow"), GateTest.repo + "@" + GateTest.push("rc-allow-other"));
+        c.pod("dev", "b", GateTest.repo + ":loaded", "sha256:" + "a".repeat(64));
+        c.pod("dev", "c", "not an image", "");
+        Result r = recheck(c, ALLOW_ANYTHING, "", true);
+        assertEquals(List.of("dev/c"), r.findings().stream().map(f -> f.namespace() + "/" + f.pod()).toList(), "only the name no rule can cover");
+    }
+
+    @Test void initContainersAndCrashLoopsAreLookedAt() throws Exception {
+        String id = GateTest.repo + "@" + GateTest.push("rc-states");
+        Cluster c = new Cluster().namespace("production");
+        ObjectNode pod = c.pod("production", "p", GateTest.repo + "@" + sealed("rc-states-ok"), "");
+        ((ObjectNode) pod.path("status").path("containerStatuses").get(0)).put("imageID", pod.path("spec").path("containers").get(0).path("image").asText());
+        ((ObjectNode) pod.path("spec")).putArray("initContainers").addObject().put("name", "sidecar").put("image", GateTest.repo + ":rc-states");
+        ((ObjectNode) pod.path("status")).putArray("initContainerStatuses").addObject().put("name", "sidecar").put("imageID", id).putObject("state").putObject("running");
+        ObjectNode crash = (ObjectNode) c.pod("production", "crash", GateTest.repo + ":rc-states", id).path("status").path("containerStatuses").get(0);
+        crash.putObject("state").putObject("waiting").put("reason", "CrashLoopBackOff");
+        crash.putObject("lastState").putObject("terminated");
+        assertEquals(List.of("p/sidecar", "crash/app"), recheck(c, GateTest.ACME_POLICY, "", false).findings().stream().map(f -> f.pod() + "/" + f.container()).toList());
     }
 
     @Test void aPlatformManifestOfTheSealedIndexCountsAsTheIndex() throws Exception {
@@ -131,6 +161,13 @@ class RecheckTest {
         Cluster c = new Cluster().namespace("production");
         c.pod("production", "multi-1", GateTest.repo + "@" + index, GateTest.repo + "@" + child);
         assertEquals(List.of(), recheck(c, GateTest.ACME_POLICY, "", false).findings());
+        // …and the other way round: the pod names a sealed platform manifest, the runtime reports the index it came with.
+        GateTest.attach(child, TestPki.seal(GateTest.acme, child, GateTest.tsa, GateTest.AN_HOUR_AGO));
+        String unsealedIndex = GateTest.registry.push("acme/payments-api", "rc-multi-2",
+            ("{\"schemaVersion\":2,\"manifests\":[{\"digest\":\"" + child + "\"}]}").getBytes(StandardCharsets.UTF_8));
+        Cluster other = new Cluster().namespace("production");
+        other.pod("production", "multi-2", GateTest.repo + "@" + child, GateTest.repo + "@" + unsealedIndex);
+        assertEquals(List.of(), recheck(other, GateTest.ACME_POLICY, "", false).findings());
     }
 
     @Test void anImageThatNoLongerQualifiesIsFoundAfterThePolicyChanges() throws Exception {
@@ -174,7 +211,16 @@ class RecheckTest {
     @Test void aContainerWhoseDigestTheNodeDoesNotReportIsAFinding() throws Exception {
         Cluster c = new Cluster().namespace("production");
         c.pod("production", "odd-1", GateTest.repo + ":whatever", "");
-        assertTrue(recheck(c, GateTest.ACME_POLICY, "", false).findings().get(0).reason().contains("does not report which image digest"));
+        c.pod("production", "loaded-1", GateTest.repo + ":whatever", "sha256:" + "a".repeat(64));   // an image id, not a manifest
+        List<Finding> found = recheck(c, GateTest.ACME_POLICY, "", false).findings();
+        assertEquals(2, found.size());
+        for (Finding f : found) {
+            assertTrue(f.reason().contains("reports no registry digest"), f.reason());
+            assertNotNull(f.policy());
+        }
+        // Under an audit rule it is an audit finding, like any other.
+        Result audit = recheck(c, "mode: audit\n" + GateTest.ACME_POLICY, "", true);
+        assertTrue(audit.findings().stream().allMatch(Finding::audit) && c.events.isEmpty());
     }
 
     @Test void theApiClientSendsTheTokenAndFollowsPages(@TempDir Path dir) throws Exception {

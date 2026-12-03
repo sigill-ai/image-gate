@@ -134,17 +134,31 @@ public class Main {
         }
 
         if (recheck) {
-            Recheck sweep = new Recheck(gate, Recheck.kube(opt.get("kube-api"), path(opt, "kube-token"), path(opt, "kube-ca")),
-                opt.get("namespace-labels"), Set.of(opt.getOrDefault("exempt-namespaces", "kube-system").split(",")),
-                Boolean.parseBoolean(opt.getOrDefault("events", "false")));
-            if (!opt.containsKey("every")) {
-                Recheck.Result r = sweep.run();
+            long minutes = 0;
+            if (opt.containsKey("every") && (!opt.get("every").matches("\\d{1,6}") || (minutes = Long.parseLong(opt.get("every"))) == 0)) {
+                System.err.println("--every needs a number of minutes above 0");
+                return 2;
+            }
+            Recheck sweep;
+            Recheck.Result once = null;
+            try {
+                sweep = new Recheck(gate, Recheck.kube(opt.get("kube-api"), path(opt, "kube-token"), path(opt, "kube-ca")),
+                    opt.get("namespace-labels"), new java.util.HashSet<>(List.of(opt.getOrDefault("exempt-namespaces", "kube-system").split(","))),
+                    Boolean.parseBoolean(opt.getOrDefault("events", "false")));
+                if (minutes == 0) once = sweep.run();
+            } catch (Exception e) {   // not a finding: a pipeline must be able to tell the two apart
+                System.err.println("image-gate: recheck failed: " + e.getMessage());
+                return 2;
+            }
+            if (once != null) {
+                Recheck.Result r = once;
                 for (Recheck.Finding f : r.findings()) {
-                    line("pod", f.namespace() + "/" + f.pod() + " · container " + f.container());
-                    line("image", f.image());
+                    // Names and reasons come from pod specs and registries: no control characters onto a terminal.
+                    line("pod", printable(f.namespace() + "/" + f.pod() + " · container " + f.container()));
+                    line("image", printable(f.image()));
                     if (f.policy() != null) line("policy", f.policy());
                     line("verdict", f.verdict() + (f.audit() ? " (audit mode: would be allowed anyway)" : ""));
-                    line("reason", f.reason().replace("\n", "\n              "));
+                    line("reason", printable(f.reason()).replace("\n", "\n              "));
                     System.out.println();
                 }
                 long refused = r.findings().stream().filter(f -> !f.audit()).count();
@@ -153,8 +167,6 @@ public class Main {
                     + (r.findings().size() > refused ? "; " + (r.findings().size() - refused) + " more under audit rules" : "") + ".");
                 return refused == 0 ? 0 : 1;
             }
-            long minutes = Long.parseLong(opt.get("every"));
-            if (minutes <= 0) { System.err.println("--every needs a number of minutes above 0"); return 2; }
             System.err.println("image-gate: rechecking running pods every " + minutes + " minute(s)");
             while (true) {
                 try {
@@ -181,7 +193,7 @@ public class Main {
                 if (s.sealedAt() != null)
                     line("time", Gate.utc(s.sealedAt()) + " · " + (s.qualifiedTimestamp() ? "qualified timestamp by " + s.tsa() + " (EU trusted lists)"
                         : "timestamp by " + s.tsa()));
-                if (!s.run().isEmpty()) line("made by", Policy.RunRule.describe(s.run()) + " (run identity in the seal)");
+                if (!s.run().isEmpty() && d.verdict() != Verdict.FAIL) line("made by", Policy.RunRule.describe(s.run()) + " (run identity in the seal)");
                 if (s.revokedAt() != null) line("revocation", "certificate revoked " + Gate.utc(s.revokedAt()));
                 if (s.postQuantum() != null && s.postQuantumFailure() == null)
                     line("post-quantum", "ML-DSA signature by " + s.postQuantum() + " verified (pinned certificate; checked outside EU DSS)");
@@ -217,6 +229,8 @@ public class Main {
     private static Path path(Map<String, String> opt, String name) {
         return opt.containsKey(name) ? Path.of(opt.get(name)) : null;
     }
+
+    private static String printable(String s) { return s.replaceAll("[\\p{Cntrl}&&[^\n]]", "?"); }
 
     private static void line(String label, String value) {
         System.out.printf("%-13s %s%n", label, value);

@@ -92,9 +92,9 @@ public class Gate {
         return l;
     }
 
-    /** A decision that is not an admission: the recheck of running pods asks, and logs its own findings. */
-    Decision decideQuietly(String image, Workload w) {
-        return decide(current(), image, w == null ? Workload.NONE : w);
+    /** For an image that cannot be verified ({@code why}): what its rule says without looking — an allow rule still allows. */
+    Decision decideUnchecked(String image, Workload w, String why) {
+        return decide(current(), image, w == null ? Workload.NONE : w, why);
     }
 
     /** Whether {@code child} is one of the platform manifests of the image index {@code index} names by digest. */
@@ -109,7 +109,7 @@ public class Gate {
     }
 
     public Decision decide(String image, Workload w) {
-        Decision d = decide(current(), image, w == null ? Workload.NONE : w);
+        Decision d = decide(current(), image, w == null ? Workload.NONE : w, null);
         if (!logDecisions) return d;
         ObjectNode log = JSON.createObjectNode().put("time", Instant.now().toString()).put("image", image)
             .put("pinned", d.pinned).put("namespace", w == null ? null : w.namespace()).put("pod", w == null ? null : w.name())
@@ -121,7 +121,7 @@ public class Gate {
         return d;
     }
 
-    private Decision decide(Loaded l, String image, Workload w) {
+    private Decision decide(Loaded l, String image, Workload w, String unverifiable) {
         boolean auditAll = "audit".equals(l.policy.mode());
         ImageRef ref;
         try {
@@ -139,6 +139,7 @@ public class Gate {
         if ("deny".equals(rule.action()))
             return new Decision(image, null, rule.name(), Verdict.FAIL, audit, audit,
                 "Policy \"" + rule.name() + "\" denies this image.", null);
+        if (unverifiable != null) return new Decision(image, null, rule.name(), Verdict.FAIL, audit, audit, unverifiable, null);
 
         String digest;
         Cached c;

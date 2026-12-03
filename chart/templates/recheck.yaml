@@ -63,7 +63,7 @@ spec:
             {{- if $labels }}
             - --namespace-labels={{ join "," $labels }}
             {{- end }}
-            - --exempt-namespaces={{ join "," (append .Values.namespaces.exempt .Release.Namespace) }}
+            - --exempt-namespaces={{ join "," (append .Values.namespaces.exempt .Release.Namespace | uniq) }}
             {{- if .Values.euTrustedLists.enabled }}
             - --eu-trusted-lists=/var/lib/image-gate/eu-trusted-lists
             - --eu-trusted-lists-refresh={{ if .Values.euTrustedLists.existingClaim }}0{{ else }}{{ .Values.euTrustedLists.refreshHours | int }}{{ end }}
