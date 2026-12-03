@@ -4,6 +4,9 @@ Lets a container image run only when it carries a valid **eIDAS seal**: a detach
 image digest, made with an organisation's certificate and carrying an RFC 3161 timestamp.
 
 - **The verdict is EU DSS's**, the European Commission's validation library (ETSI EN 319 102-1) — not ours.
+- **Trust comes from the EU trusted lists, or from certificates you pin.** With the lists, the gate reports how
+  EU DSS classifies the seal — for a Sigill seal: `AdESeal-QC`, an advanced electronic seal supported by a
+  qualified certificate, with a qualified timestamp.
 - **The gate never calls Sigill.** It reads the seal from the registry, next to the image, and checks it against
   trust material it holds locally. Sigill takes part once, when the image is sealed.
 - **One verifier, two wrappers today:** a Kubernetes admission webhook and a command-line tool for pipelines.
@@ -20,7 +23,7 @@ It does not prove how the image was built or that it is free of vulnerabilities.
 ## Check an image by hand
 
 ```sh
-docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate:0.1.0 \
+docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate:0.2.0 \
   verify ghcr.io/acme/payments-api:v2.4.1 --trust-dir /trust --report /trust/report.xml
 ```
 
@@ -28,7 +31,7 @@ docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate:0.1.0 \
 image         ghcr.io/acme/payments-api:v2.4.1@sha256:9b1f…c07a
 seal          CAdES, RSASSA-PSS, SHA256
 sealed by     Acme AS (NTRNO-999999999) · pinned certificate
-time          2026-12-02 09:14:03 UTC · timestamp by Example TSA (pinned, not qualified)
+time          2026-12-02 09:14:03 UTC · timestamp by Example TSA (pinned)
 verdict       PASS
 reason        Sealed by Acme AS (NTRNO-999999999) 2026-12-02 09:14:03 UTC.
 report        /trust/report.xml (ETSI TS 119 102-2)
@@ -59,6 +62,56 @@ image-gate certs seal.p7s --out ./candidates
 That output is what the seal claims. Compare it with what the sealing organisation tells you through another
 channel before pinning anything.
 
+### EU trusted lists
+
+The EU publishes which trust services are qualified: a list of trusted lists, and one list per country. With them
+the gate needs no pinned certificate for a seal made with a qualified certificate, or for a qualified timestamp.
+
+```sh
+image-gate trusted-lists ./eu-lists      # fetch the lists (about 35 MB) and check their signatures
+image-gate verify ghcr.io/sigill-ai/image-gate:0.2.0 --policy policy.yaml \
+  --eu-trusted-lists ./eu-lists --trust-dir ./trust
+```
+
+```
+sealed by     SIGILL AS (NTRNO-937 798 970) · AdESeal-QC (EU trusted lists)
+time          2026-12-02 19:26:49 UTC · qualified timestamp by BalTstamp QTSA TSU1 (EU trusted lists)
+verdict       PASS
+```
+
+```yaml
+policies:
+  - name: sigill-releases
+    images: [ghcr.io/sigill-ai/*]
+    seal: {trust: eu-trusted-list, organizationIdentifier: NTRNO-937 798 970}
+    timestamp: {qualified: true}
+```
+
+- **`trust: eu-trusted-list`** admits a seal only when the lists confirm its certificate as a qualified
+  certificate for electronic seals (`AdESeal-QC` or `QESeal`). A person's qualified signature does not count, even
+  when their certificate carries the organisation's identifier. The lists vouch for every organisation that holds
+  such a certificate, so the rule must name yours: `organizationIdentifier` is mandatory.
+- **Every timestamp in the seal must be qualified** under that trust. The earliest timestamp decides when the seal
+  was made, also for judging a revocation, so one of a lesser kind is refused.
+- **Only qualified services count**, and only for the periods in which they were granted: CAs for qualified
+  certificates, qualified timestamp authorities, and those CAs' OCSP responders. Withdrawn services and
+  non-qualified ones on the lists are no trust anchors here.
+- **`timestamp: {qualified: true}`** can be met under either kind of trust, once the lists are loaded.
+- **Under `trust: pinned`** the lists only add what the seal and its timestamp are. They never make a certificate
+  you have not pinned trusted.
+- **How the lists are trusted.** The list of lists must be signed by one of the European Commission's signing
+  certificates the gate carries ([`eu-lotl-signers.pem`](src/main/resources/eu-lotl-signers.pem): the six the
+  current list names as its signers, taken from the EU DSS project); later changes of signer are followed from
+  there. A list whose signature does not verify, or that has expired, is left out — seals that depend on it are
+  then refused, and the gate logs which lists are left out and which expire within a week.
+- **Revocation** is judged from what the seal itself carries, or from a `*.crl` in the trust directory. The gate
+  fetches none.
+- **Offline.** The gate reads the directory and never the network, unless you start it with
+  `--eu-trusted-lists-refresh HOURS`. Fill the directory where there is a network path and carry it to the site,
+  like the images. A list that cannot be downloaded stays in use from its last good copy until that expires;
+  `image-gate trusted-lists` says which ones it could not download, and fails when that is the list of lists.
+- A hybrid seal still needs its post-quantum certificate pinned: no trusted list covers those yet.
+
 ### Verify image-gate itself
 
 Every release of this image and its Helm chart is sealed by Sigill (a hybrid seal with a qualified timestamp).
@@ -66,8 +119,8 @@ Every release of this image and its Helm chart is sealed by Sigill (a hybrid sea
 
 ```sh
 git clone https://github.com/sigill-ai/image-gate && cd image-gate
-docker run --rm -v "$PWD/trust/sigill:/trust:ro" ghcr.io/sigill-ai/image-gate:0.1.0 \
-  verify ghcr.io/sigill-ai/image-gate:0.1.0 ghcr.io/sigill-ai/charts/image-gate:0.1.0 --trust-dir /trust
+docker run --rm -v "$PWD/trust/sigill:/trust:ro" ghcr.io/sigill-ai/image-gate:0.2.0 \
+  verify ghcr.io/sigill-ai/image-gate:0.2.0 ghcr.io/sigill-ai/charts/image-gate:0.2.0 --trust-dir /trust
 ```
 
 | File | Certificate | SHA-256 fingerprint |
@@ -89,7 +142,7 @@ certificates from time to time, so this set will grow; SK ID's RSA unit is not i
 ```sh
 kubectl create namespace image-gate
 kubectl -n image-gate create configmap image-gate-trust --from-file=trust/
-helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate --version 0.1.0 -f values.yaml
+helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate --version 0.2.0 -f values.yaml
 ```
 
 - **Pods** are checked when created. A tag is rewritten to the digest that was checked
@@ -100,6 +153,8 @@ helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate 
 - `failurePolicy: Fail`, two replicas and a disruption budget. `kube-system` and the gate's own namespace are
   exempt. Updates to running pods reach the gate only when an image changes.
 - With `networkPolicy.enabled`, the gate's namespace can reach DNS and what you list (the registry), nothing else.
+- `euTrustedLists.enabled` loads the EU trusted lists: fetched by the gate every `refreshHours`, or only read,
+  from a volume you fill (`existingClaim`, mounted read-only).
 
 ```
 $ kubectl apply -f payments-api.yaml
@@ -145,7 +200,9 @@ policies:
     seal:
       organizationIdentifier: NTRNO-999999999   # from the certificate subject (2.5.4.97) …
       organization: Acme AS                     # … and/or its O attribute
+      trust: pinned                             # default; or eu-trusted-list (see "EU trusted lists")
     timestamp:
+      qualified: true                           # optional: needs the EU trusted lists
       sealedBefore: 2026-12-01T16:00:00Z        # optional: shut out everything sealed after an incident
     onIndeterminate: deny            # or allow: admit when revocation status cannot be established
     mode: audit                      # optional per rule
@@ -221,8 +278,6 @@ For ECS, Nomad, plain Docker hosts and CI, run `image-gate verify` as a step bef
 
 ## Not built yet
 
-- **EU trusted lists.** Only `trust: pinned` works. `trust: eu-trusted-list` and `timestamp.qualified: true`
-  are accepted in a policy and always refuse, because nothing here can establish qualification yet.
 - **Fetching revocation data online.** The gate uses what is in the seal or the trust directory.
 - **Cloud registry identities** (ECR, ACR, Artifact Registry). The gate authenticates with a docker
   `config.json` (`--docker-config`, chart value `dockerConfigSecret`) or anonymously; it does not read pod
