@@ -93,12 +93,13 @@ jobs:
           [ "sha256:$(sha256sum seal/image-gate.manifest.json | cut -d' ' -f1)" = "${{ steps.image.outputs.digest }}" ]
           [ "sha256:$(sha256sum seal/image-gate-chart.manifest.json | cut -d' ' -f1)" = "${{ steps.chart.outputs.digest }}" ]
 
-      - uses: sigill-ai/evidence-action@29c7582a2072557734f1d566abeaf292462ce46b # v1.1.0
+      - uses: sigill-ai/evidence-action@959ff41b2a95202855c7caf037d735c056882fdc # v1.2.0
         with:
           files: seal/*.json
           mode: seal
           pqc: true
           qualified: true
+          run-identity: true   # the seals name this repository, workflow and tag
 
       - name: Attach the seals next to the image and the chart, and to the release
         env:
