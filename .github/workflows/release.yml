@@ -1,16 +1,13 @@
 # Publishing a GitHub release builds the image and the chart, pushes both to GHCR, and seals both with Sigill —
 # the way this gate expects images to be sealed. The seals sit next to the image and the chart as OCI referrers,
-# and on the GitHub release. It can also be started by hand for an existing release tag.
+# and on the GitHub release. To publish an existing release again, start it by hand from that tag
+# ("Use workflow from" → Tags): the run then builds the tag it runs on, and the seals name that tag.
 name: Release
 
 on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to (re)publish, e.g. v0.1.0"
-        required: true
 
 permissions:
   contents: read
@@ -19,7 +16,7 @@ env:
   IMAGE: ghcr.io/sigill-ai/image-gate
   CHARTS: ghcr.io/sigill-ai/charts
   SEAL_TYPE: application/vnd.sigill.seal.cades.v1
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   publish:
@@ -30,9 +27,11 @@ jobs:
       packages: write    # push the image, the chart and their seals
       id-token: write    # the job's identity towards Sigill; no secret is stored
     steps:
+      # The seal names the ref this run is on: never build anything else.
+      - name: Only from a tag
+        run: '[ "$GITHUB_REF_TYPE" = tag ] || { echo "start this workflow from a release tag, not from $GITHUB_REF"; exit 1; }'
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ env.TAG }}
 
       - name: Version from the tag
         run: |
