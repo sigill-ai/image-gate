@@ -7,10 +7,16 @@ image digest, made with an organisation's certificate and carrying an RFC 3161 t
 - **Trust comes from the EU trusted lists, or from certificates you pin.** With the lists, the gate reports how
   EU DSS classifies the seal — for a Sigill seal: `AdESeal-QC`, an advanced electronic seal supported by a
   qualified certificate, with a qualified timestamp.
+- **It can require the release workflow, not just the organisation.** A seal can carry the GitHub Actions run
+  that asked for it, and a policy can name the repository, workflow, ref and environment it must come from: see
+  [Which run made the seal](#which-run-made-the-seal).
 - **The gate never calls Sigill.** It reads the seal from the registry, next to the image, and checks it against
   trust material it holds locally. Sigill takes part once, when the image is sealed.
 - **One verifier, two wrappers today:** a Kubernetes admission webhook and a command-line tool for pipelines.
-- **No operator, no CRDs, no Kubernetes API access.** It reads a policy file and answers yes or no.
+- **No operator, no CRDs.** It reads a policy file and answers yes or no. The admission webhook has no
+  Kubernetes API access at all; the optional recheck of running pods is a pod of its own that may list pods.
+- **It can look again at what is running.** Admission decides once. The recheck asks the same question of every
+  running container, later, by the digest it actually runs: see [What is running](#what-is-running).
 
 | A seal proves | How |
 |---|---|
@@ -23,7 +29,7 @@ It does not prove how the image was built or that it is free of vulnerabilities.
 ## Check an image by hand
 
 ```sh
-docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate:0.2.0 \
+docker run --rm -v "$PWD/trust:/trust" ghcr.io/sigill-ai/image-gate:0.3.0 \
   verify ghcr.io/acme/payments-api:v2.4.1 --trust-dir /trust --report /trust/report.xml
 ```
 
@@ -69,7 +75,7 @@ the gate needs no pinned certificate for a seal made with a qualified certificat
 
 ```sh
 image-gate trusted-lists ./eu-lists      # fetch the lists (about 35 MB) and check their signatures
-image-gate verify ghcr.io/sigill-ai/image-gate:0.2.0 --policy policy.yaml \
+image-gate verify ghcr.io/sigill-ai/image-gate:0.3.0 --policy policy.yaml \
   --eu-trusted-lists ./eu-lists --trust-dir ./trust
 ```
 
@@ -119,8 +125,8 @@ Every release of this image and its Helm chart is sealed by Sigill (a hybrid sea
 
 ```sh
 git clone https://github.com/sigill-ai/image-gate && cd image-gate
-docker run --rm -v "$PWD/trust/sigill:/trust:ro" ghcr.io/sigill-ai/image-gate:0.2.0 \
-  verify ghcr.io/sigill-ai/image-gate:0.2.0 ghcr.io/sigill-ai/charts/image-gate:0.2.0 --trust-dir /trust
+docker run --rm -v "$PWD/trust/sigill:/trust:ro" ghcr.io/sigill-ai/image-gate:0.3.0 \
+  verify ghcr.io/sigill-ai/image-gate:0.3.0 ghcr.io/sigill-ai/charts/image-gate:0.3.0 --trust-dir /trust
 ```
 
 | File | Certificate | SHA-256 fingerprint |
@@ -142,7 +148,7 @@ certificates from time to time, so this set will grow; SK ID's RSA unit is not i
 ```sh
 kubectl create namespace image-gate
 kubectl -n image-gate create configmap image-gate-trust --from-file=trust/
-helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate --version 0.2.0 -f values.yaml
+helm -n image-gate install image-gate oci://ghcr.io/sigill-ai/charts/image-gate --version 0.3.0 -f values.yaml
 ```
 
 - **Pods** are checked when created. A tag is rewritten to the digest that was checked
@@ -164,8 +170,8 @@ registry.example.com/acme/payments-api:v2-rc@sha256:80f8…3540
   Policy "acme-production" requires a seal by organisation NTRNO-999999999.
 ```
 
-Changes to the policy reach the running gate within about a minute, without a restart. New trust material needs
-`kubectl rollout restart`.
+Changes to the policy reach the running gate within about a minute, without a restart. Changed trust material
+(certificates, CRLs) is read at start: `kubectl rollout restart` the gate, and the recheck if you run it.
 
 ### Scoping
 
@@ -174,6 +180,54 @@ Two layers, both optional:
 1. **Which namespaces the webhook sees at all** — chart values `namespaces.exempt` and `namespaces.matchLabels`
    (for an opt-in rollout: only namespaces carrying a label are gated).
 2. **Which rule applies** — `match` in the policy: namespace globs, pod-name globs, pod labels.
+
+### What is running
+
+Admission decides when a pod is created, and never again. With `recheck.enabled` a separate pod asks, every
+`recheck.minutes` (15 by default), for each running container in the gated namespaces: would the gate admit the
+image this container actually runs, under the policy it has now? It reports what would be refused, as a log line
+and as a Warning event on the pod. It stops and evicts nothing.
+
+```
+$ kubectl -n shop-legacy describe pod old-batch
+  Warning  ImageGateRecheck  image-gate  The image gate would refuse container old-batch
+           (registry.example.com/acme/payments-api@sha256:fc47…62de) now: No seal found for this image.
+           Policy "acme-production" requires a seal by organisation NTRNO-999999999.
+
+$ kubectl -n image-gate logs deploy/image-gate-recheck
+{"time":"2026-12-03T09:32:58Z","recheck":"finding","namespace":"shop-legacy","pod":"old-batch","container":"old-batch",
+ "image":"registry.example.com/acme/payments-api@sha256:fc47…62de","policy":"acme-production","verdict":"FAIL","audit":false,
+ "reason":"No seal found for this image.\nPolicy \"acme-production\" requires a seal by organisation NTRNO-999999999."}
+{"time":"2026-12-03T09:32:58Z","recheck":"sweep","namespaces":3,"pods":6,"containers":6,"wouldRefuse":1,"wouldRefuseInAudit":0}
+```
+
+It finds:
+
+- **Pods that never passed the gate**: started before the gate was installed, while the webhook was away, or in
+  a namespace that was not gated yet.
+- **Images that no longer qualify**: you set `sealedBefore` after an incident, changed the policy or the trust
+  material, or the seal was removed from the registry. A pass is remembered for an hour, so a removed seal can
+  take that long to show.
+- **A container running something the gate would not admit, whatever its pod names.** The digest judged is the
+  one the node reports for the container (`imageID`). When it differs from the digest the pod names, the finding
+  says so.
+
+What it cannot do:
+
+- **It trusts the node's report.** A node that lies about what it runs is not caught here, and a runtime may
+  report another digest of the same image than the pod names; the finding then shows both.
+- **It does not look inside a container.** Files changed or processes started in a running container leave the
+  image digest as it was. That is the job of a runtime security tool.
+- **It cannot check an image that was loaded onto a node instead of pulled.** The node has no registry digest
+  for it, and that is the finding.
+- **A swap to another image the gate would admit is not a finding.**
+
+The recheck's service account may list namespaces and pods cluster-wide and create events (a ClusterRole the
+chart adds only when `recheck.enabled`). It contacts the registries that running pods name, under the same rules
+as admission, so give it the same `networkPolicy`. With `networkPolicy.enabled` it also needs a path to the API
+server: an `ipBlock` for its address in `networkPolicy.egress` on most network plugins, or on Cilium (where an
+`ipBlock` never matches the API server) a CiliumNetworkPolicy with `toEntities: [kube-apiserver]` for the recheck
+pod. As a one-off: `image-gate recheck` (exit 1 when something would be refused, 2 on an error).
 
 ## Policy
 
@@ -201,6 +255,12 @@ policies:
       organizationIdentifier: NTRNO-999999999   # from the certificate subject (2.5.4.97) …
       organization: Acme AS                     # … and/or its O attribute
       trust: pinned                             # default; or eu-trusted-list (see "EU trusted lists")
+      run:                                      # optional: the GitHub Actions run that asked for the seal
+        repository: acme/payments-api           #   (see "Which run made the seal"); one of these two is required
+        repositoryId: 424242                    #   GitHub's numeric id: a re-created repository does not match
+        workflow: release.yml                   #   the file under .github/workflows/
+        ref: refs/tags/v*                       #   * is the only wildcard
+        environment: release-signing            #   the GitHub environment of the sealing job
     timestamp:
       qualified: true                           # optional: needs the EU trusted lists
       sealedBefore: 2026-12-01T16:00:00Z        # optional: shut out everything sealed after an incident
@@ -224,7 +284,7 @@ Unknown keys fail the load, and a policy that fails to load never replaces the o
 Four checks in fixed order; the first "no" refuses.
 
 1. **A seal exists** for the digest and is a valid signature over exactly that digest, by a trusted certificate.
-2. **It names the expected organisation.**
+2. **It names the expected organisation**, and the run that made it when the rule has `run`.
 3. **A trusted timestamp proves when** it was sealed (and that this is before `sealedBefore`, if set).
 4. **The certificate was good at that time.** Revoked *after* sealing: fine. Revoked *before* sealing: refused.
    Status unknown: *indeterminate*.
@@ -236,6 +296,39 @@ CAs drop expired certificates from their CRLs.
 
 *Indeterminate* is refused unless the rule says `onIndeterminate: allow`, and even then it is reported as
 indeterminate, never as valid. An untrusted or revoked certificate is always refused, whatever that setting says.
+
+### Which run made the seal
+
+The certificate says which organisation sealed. It does not say which of that organisation's pipelines, people or
+keys asked for the seal. A seal made from GitHub Actions with Sigill's `runIdentity` (`run-identity: true` in
+`sigill-ai/evidence-action`) carries that inside the signature: the repository and its numeric id, the workflow
+file and ref, the commit, the run and the job's environment. Sigill takes them from the identity token GitHub signs
+for the run, never from the workflow itself, and writes them as signed attributes with the identifiers Sigstore's
+Fulcio uses for the same facts.
+
+```
+made by       acme/payments-api · release.yml @ refs/tags/v2.4.1 · environment release-signing (run identity in the seal)
+```
+
+A rule with `seal.run` admits only a seal that names such a run:
+
+```
+  The seal does not say which run made it.
+  Policy "production" requires a seal by organisation NTRNO-999999999, made by a run of acme/payments-api
+  (id 424242), workflow release.yml, ref refs/tags/v*, environment release-signing.
+```
+
+- **Who can change what counts as a release is then whoever owns this policy**, not whoever administers the
+  sealing account: a seal made by hand, with an API key, by another repository or by another workflow carries no
+  such run, or another one, and is refused.
+- **Sigill writes it, under the seal's key.** It is not GitHub's signature. It is as trustworthy as the seal: pin
+  the certificate you expect, and it counts only once the signature does. In a hybrid seal both signatures must
+  carry the same run.
+- **`repository` can be renamed and re-created; `repositoryId` cannot.** Name the id where that matters.
+- **`ref` is only as strict as GitHub makes it.** Whoever can push a tag or branch that fits the pattern runs
+  their own version of the workflow file. Protect those refs in GitHub.
+- **`environment` is the environment's name.** Whether it has required reviewers is a setting in GitHub.
+- **It does not say what the workflow built.** Keep build provenance for that.
 
 ### Hybrid seals (post-quantum)
 

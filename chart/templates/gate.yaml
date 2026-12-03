@@ -25,7 +25,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: image-gate, app.kubernetes.io/instance: {{ .Release.Name }}}
     spec:
-      automountServiceAccountToken: false   # the gate never talks to the Kubernetes API
+      automountServiceAccountToken: false   # the webhook never talks to the Kubernetes API (the recheck, a pod of its own, does)
       securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
       topologySpreadConstraints:
         - maxSkew: 1

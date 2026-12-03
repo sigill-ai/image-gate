@@ -45,6 +45,15 @@ namespaces:
   # e.g. {gate.sigill.ai/enforce: "true"}. Finer scoping (namespace globs, pod names, pod labels) is policy.
   matchLabels: {}
 
+# Looks again at what is running (README: "What is running"): a separate pod asks every `minutes` whether each
+# running container's image would be admitted now, and logs what would not (with `events`, also as a Warning event
+# on the pod). It may list namespaces and pods cluster-wide. With networkPolicy.enabled it needs a path to the API
+# server, which the chart cannot write for you; pods are labelled app.kubernetes.io/name: image-gate-recheck.
+recheck:
+  enabled: false
+  minutes: 15
+  events: true
+
 failurePolicy: Fail      # gate down = no new pods in gated namespaces; hence two replicas and a disruption budget
 timeoutSeconds: 10
 

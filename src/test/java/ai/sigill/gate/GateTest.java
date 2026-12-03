@@ -265,6 +265,116 @@ class GateTest {
         assertDenied(gate.decide(repo + "@" + late, Workload.NONE), "only accepts seals made before");
     }
 
+    // ── which run made the seal ─────────────────────────────────────────────────────────────────────────────
+
+    static final String ARC = "1.3.6.1.4.1.57264.1.";
+
+    /** The run identity Sigill signs into a seal for a GitHub Actions run (docs/run-identity-in-seal-spec.md in the platform). */
+    static Map<String, String> run(String repository, String id, String workflow, String ref, String environment) {
+        Map<String, String> run = new java.util.LinkedHashMap<>();
+        run.put(ARC + "8", "https://token.actions.githubusercontent.com");
+        run.put(ARC + "12", "https://github.com/" + repository);
+        run.put(ARC + "13", "0123456789abcdef0123456789abcdef01234567");
+        run.put(ARC + "14", ref);
+        run.put(ARC + "15", id);
+        run.put(ARC + "18", "https://github.com/" + repository + "/.github/workflows/" + workflow + "@" + ref);
+        run.put(ARC + "21", "https://github.com/" + repository + "/actions/runs/5121/attempts/1");
+        if (environment != null) run.put(ARC + "23", environment);
+        return run;
+    }
+
+    static final Map<String, String> RELEASE_RUN = run("acme/payments-api", "424242", "release.yml", "refs/tags/v2.4.1", "release-signing");
+    static final String RUN_POLICY = ACME_POLICY
+        + "      run: {repository: acme/payments-api, repositoryId: 424242, workflow: release.yml, ref: 'refs/tags/v*', environment: release-signing}\n";
+
+    static String sealedByRun(String tag, Map<String, String> run) throws Exception {
+        String digest = push(tag);
+        attach(digest, TestPki.sealWithRuns(java.util.List.of(acme), java.util.Collections.singletonList(run), digest, tsa, AN_HOUR_AGO));
+        return digest;
+    }
+
+    @Test void aSealMadeByTheNamedRunIsAllowed_AndTheDecisionSaysWhichRun() throws Exception {
+        Decision d = gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + sealedByRun("run-ok", RELEASE_RUN), Workload.NONE);
+        assertEquals(Verdict.PASS, d.verdict(), d.reason());
+        assertTrue(d.reason().contains("made by acme/payments-api · release.yml @ refs/tags/v2.4.1 · environment release-signing"), d.reason());
+        assertEquals(RELEASE_RUN, d.seal().run());
+        // A rule that does not ask leaves such a seal alone, and still says which run made it.
+        assertEquals(Verdict.PASS, gate(ACME_POLICY, pinnedCerts).decide(repo + ":run-ok", Workload.NONE).verdict());
+    }
+
+    @Test void aSealThatNamesNoRunIsRefusedWhenThePolicyAsksForOne() throws Exception {
+        String digest = push("run-none");
+        attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));   // sealed by the right organisation, by hand or by a key
+        Decision d = gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE);
+        assertDenied(d, "The seal does not say which run made it.");
+        assertTrue(d.reason().contains("made by a run of acme/payments-api (id 424242), workflow release.yml, ref refs/tags/v*, environment release-signing"), d.reason());
+    }
+
+    @Test void everyPartOfTheRunMustFit() throws Exception {
+        Gate gate = gate(RUN_POLICY, pinnedCerts);
+        Map<String, Map<String, String>> wrong = new java.util.LinkedHashMap<>();
+        wrong.put("not by repository acme/payments-api", run("acme/other", "424242", "release.yml", "refs/tags/v2.4.1", "release-signing"));
+        wrong.put("not by repository id 424242", run("acme/payments-api", "999", "release.yml", "refs/tags/v2.4.1", "release-signing"));   // the name, re-created
+        wrong.put("not by workflow release.yml", run("acme/payments-api", "424242", "ci.yml", "refs/tags/v2.4.1", "release-signing"));
+        wrong.put("not from a ref matching refs/tags/v*", run("acme/payments-api", "424242", "release.yml", "refs/heads/main", "release-signing"));
+        wrong.put("outside any environment, not in environment release-signing", run("acme/payments-api", "424242", "release.yml", "refs/tags/v2.4.1", null));
+        wrong.put("in environment staging, not in environment release-signing", run("acme/payments-api", "424242", "release.yml", "refs/tags/v2.4.1", "staging"));
+        Map<String, String> elsewhere = new java.util.LinkedHashMap<>(RELEASE_RUN);
+        elsewhere.put(ARC + "8", "https://gitlab.example.com");
+        wrong.put("not a GitHub Actions run", elsewhere);
+        // A workflow file whose name only ends like the expected one, and one that hides it before another "@".
+        Map<String, String> lookalike = new java.util.LinkedHashMap<>(RELEASE_RUN);
+        lookalike.put(ARC + "18", "https://github.com/acme/payments-api/.github/workflows/not-release.yml@refs/tags/v2.4.1");
+        wrong.put("not by workflow release.yml.", lookalike);
+        Map<String, String> hidden = new java.util.LinkedHashMap<>(RELEASE_RUN);
+        hidden.put(ARC + "18", "https://github.com/acme/payments-api/.github/workflows/release.yml@x@refs/tags/v2.4.1");
+        wrong.put(", not by workflow release.yml.", hidden);
+        int n = 0;
+        for (var e : wrong.entrySet())
+            assertDenied(gate.decide(repo + "@" + sealedByRun("run-wrong-" + n++, e.getValue()), Workload.NONE), e.getKey());
+    }
+
+    @Test void aRunIdentityOnlyOneSignerCarriesCountsAsNone() throws Exception {
+        // Two signatures by the organisation, both valid: the release run's attribute on one, nothing on the other. A
+        // signature that does not cover the claim does not vouch for it, and an added signer must not be able to lend one.
+        String digest = push("run-one-of-two");
+        attach(digest, TestPki.sealWithRuns(java.util.List.of(acme, acme), java.util.Arrays.asList(RELEASE_RUN, null), digest, tsa, AN_HOUR_AGO));
+        assertDenied(gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE), "does not say which run made it");
+        // …and two signers that name different runs.
+        String split = push("run-split");
+        attach(split, TestPki.sealWithRuns(java.util.List.of(acme, acme),
+            java.util.List.of(RELEASE_RUN, run("acme/other", "1", "release.yml", "refs/tags/v2.4.1", "release-signing")), split, tsa, AN_HOUR_AGO));
+        assertDenied(gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + split, Workload.NONE), "does not say which run made it");
+        // Both carrying the same one is what a hybrid seal looks like.
+        String both = push("run-both");
+        attach(both, TestPki.sealWithRuns(java.util.List.of(acme, acme), java.util.List.of(RELEASE_RUN, RELEASE_RUN), both, tsa, AN_HOUR_AGO));
+        assertEquals(Verdict.PASS, gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + both, Workload.NONE).verdict());
+    }
+
+    @Test void aRunWrittenAsRolesTheSignerClaimsIsNotARunIdentity() throws Exception {
+        // signer-attributes-v2 describes the signer, and validators show its strings as claimed roles. Sigill does not
+        // write a run there, so a seal that has one there did not get it from Sigill's run-identity path.
+        String digest = push("run-as-roles");
+        attach(digest, TestPki.sealWithRuns(java.util.List.of(acme), java.util.List.of(RELEASE_RUN), digest, tsa, AN_HOUR_AGO, true));
+        assertDenied(gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE), "does not say which run made it");
+    }
+
+    @Test void theRunIdentityIsReadFromASealThePlatformMade() throws Exception {
+        // A hybrid seal from Sigill's own builder (platform test RunIdentity_IsCarriedAndSignedByBothSigners): a classical
+        // and an ML-DSA signer, each carrying the same three attributes. This is the bytes-level agreement between the
+        // two repositories; the keys are throwaway, so only the reading is checked here.
+        byte[] p7s = GateTest.class.getResourceAsStream("/run-identity/platform-hybrid-run-identity.p7s").readAllBytes();
+        assertEquals(Map.of(
+            ARC + "12", "https://github.com/acme/payments-api",
+            ARC + "18", "https://github.com/acme/payments-api/.github/workflows/release.yml@refs/tags/v2.4.1",
+            ARC + "23", "release-signing"), SealVerifier.runIdentity(p7s));
+    }
+
+    @Test void aRunRequirementMustNameARepository() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> Policy.parse("policies:\n  - name: x\n    images: ['*']\n    seal: {run: {workflow: release.yml}}\n"));
+        assertEquals("424242", Policy.parse("policies:\n  - name: x\n    images: ['*']\n    seal: {run: {repositoryId: 424242}}\n").policies().get(0).seal().run().repositoryId());
+    }
+
     @Test void pinnedTsaIsNotAQualifiedTimestamp() throws Exception {
         String digest = push("not-qualified");
         attach(digest, TestPki.seal(acme, digest, tsa, AN_HOUR_AGO));
@@ -401,7 +511,7 @@ class GateTest {
 
     static Seal judged(Indication indication, SubIndication sub, String level, boolean qualifiedCertificate, boolean unqualifiedTimestamp) {
         return new Seal(indication, sub, java.util.List.of(), "SIGILL AS", "NTRNO-937 798 970", "Sigill Platform Seal", false,
-            AN_HOUR_AGO, true, "A qualified TSA", "CAdES", null, null, null, null, level, qualifiedCertificate, unqualifiedTimestamp);
+            AN_HOUR_AGO, true, "A qualified TSA", "CAdES", null, null, null, null, level, qualifiedCertificate, unqualifiedTimestamp, Map.of());
     }
 
     /** The cases no real seal at hand shows: what Gate.judge makes of DSS's findings under the EU trusted lists. */

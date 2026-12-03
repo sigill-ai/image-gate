@@ -92,8 +92,24 @@ public class Gate {
         return l;
     }
 
+    /** For an image that cannot be verified ({@code why}): what its rule says without looking — an allow rule still allows. */
+    Decision decideUnchecked(String image, Workload w, String why) {
+        return decide(current(), image, w == null ? Workload.NONE : w, why);
+    }
+
+    /** Whether {@code child} is one of the platform manifests of the image index {@code index} names by digest. */
+    boolean indexContains(ImageRef index, String child) {
+        try {
+            for (var m : JSON.readTree(current().registry.manifest(index, index.digest())).path("manifests"))
+                if (child.equals(m.path("digest").asText())) return true;
+        } catch (IOException | RuntimeException e) {
+            // Unreadable: not shown to be a platform of it.
+        }
+        return false;
+    }
+
     public Decision decide(String image, Workload w) {
-        Decision d = decide(current(), image, w == null ? Workload.NONE : w);
+        Decision d = decide(current(), image, w == null ? Workload.NONE : w, null);
         if (!logDecisions) return d;
         ObjectNode log = JSON.createObjectNode().put("time", Instant.now().toString()).put("image", image)
             .put("pinned", d.pinned).put("namespace", w == null ? null : w.namespace()).put("pod", w == null ? null : w.name())
@@ -105,7 +121,7 @@ public class Gate {
         return d;
     }
 
-    private Decision decide(Loaded l, String image, Workload w) {
+    private Decision decide(Loaded l, String image, Workload w, String unverifiable) {
         boolean auditAll = "audit".equals(l.policy.mode());
         ImageRef ref;
         try {
@@ -123,6 +139,7 @@ public class Gate {
         if ("deny".equals(rule.action()))
             return new Decision(image, null, rule.name(), Verdict.FAIL, audit, audit,
                 "Policy \"" + rule.name() + "\" denies this image.", null);
+        if (unverifiable != null) return new Decision(image, null, rule.name(), Verdict.FAIL, audit, audit, unverifiable, null);
 
         String digest;
         Cached c;
@@ -194,6 +211,9 @@ public class Gate {
                           || (want.organization() != null && !want.organization().equals(s.organization()))))
             return fail(s, "Sealed by " + s.sealer() + ", not by the expected organisation "
                 + (want.organizationIdentifier() != null ? want.organizationIdentifier() : want.organization()) + ".");
+        // …and, when the rule asks, the run that made it. The certificate says who sealed; this says which release process asked.
+        String notThatRun = want == null || want.run() == null ? null : want.run().mismatch(s.run());
+        if (notThatRun != null) return fail(s, notThatRun + "\n" + requirement(rule));
         // 3. A trusted timestamp proves when.
         if (s.sealedAt() == null)
             return fail(s, "The seal carries no timestamp this gate trusts, so its sealing time is unproven.");
@@ -213,6 +233,7 @@ public class Gate {
         return new Cached(Verdict.PASS, "Sealed by " + s.sealer() + " " + UTC.format(s.sealedAt())
             + (s.level() == null ? "" : ", " + s.level())
             + (s.qualifiedTimestamp() ? ", qualified timestamp" : "")
+            + (s.run().isEmpty() ? "" : "; made by " + Policy.RunRule.describe(s.run()))
             + (s.postQuantum() == null ? "." : "; post-quantum signature by " + s.postQuantum() + " verified."),
             s, System.currentTimeMillis() + PASS_TTL_MS);
     }
@@ -225,6 +246,7 @@ public class Gate {
         var want = rule.seal();
         String who = want == null ? null : want.organizationIdentifier() != null ? want.organizationIdentifier() : want.organization();
         return "Policy \"" + rule.name() + "\" requires a seal" + (who == null ? "" : " by organisation " + who)
+            + (want == null || want.run() == null ? "" : ", made by a run of " + want.run().requirement())
             + (rule.qualified() ? " with a qualified timestamp." : ".");
     }
 

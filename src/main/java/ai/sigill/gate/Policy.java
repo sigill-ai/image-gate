@@ -31,7 +31,69 @@ public record Policy(String mode, Map<String, String> registries, List<Rule> pol
     /** Where the rule applies. Every field that is set must fit; an unset field fits everything. */
     public record Match(List<String> namespaces, List<String> podNames, Map<String, String> podLabels) {}
 
-    public record SealRule(String organizationIdentifier, String organization, String trust) {}
+    public record SealRule(String organizationIdentifier, String organization, String trust, RunRule run) {}
+
+    /**
+     * The GitHub Actions run a seal must say it was made by. A seal made with Sigill's {@code runIdentity} carries
+     * that as signed attributes (the identifiers Sigstore's Fulcio uses for the same facts); the certificate says
+     * which organisation sealed, this says which release process asked. Every field that is set must fit.
+     *
+     * @param repository   owner/name, as GitHub writes it; names can be renamed and reused
+     * @param repositoryId GitHub's numeric repository id, which cannot
+     * @param workflow     the workflow file under .github/workflows/, e.g. release.yml
+     * @param ref          the ref the run was for, with {@code *} wildcards, e.g. refs/tags/v*
+     * @param environment  the GitHub environment of the sealing job
+     */
+    public record RunRule(String repository, String repositoryId, String workflow, String ref, String environment) {
+        static final String ARC = "1.3.6.1.4.1.57264.1.";
+        static final String ISSUER = ARC + "8", REPOSITORY = ARC + "12", REF = ARC + "14",
+            REPOSITORY_ID = ARC + "15", WORKFLOW = ARC + "18", ENVIRONMENT = ARC + "23";
+        static final String GITHUB_ISSUER = "https://token.actions.githubusercontent.com", GITHUB = "https://github.com/";
+
+        /** Null when the run a seal names fits this rule; otherwise what does not, as a sentence. */
+        String mismatch(Map<String, String> run) {
+            if (run == null || run.isEmpty()) return "The seal does not say which run made it.";
+            if (!GITHUB_ISSUER.equals(run.get(ISSUER))) return "The seal names a run that is not a GitHub Actions run.";
+            String by = "Made by " + describe(run);
+            if (repository != null && !(GITHUB + repository).equalsIgnoreCase(run.get(REPOSITORY)))
+                return by + ", not by repository " + repository + ".";
+            if (repositoryId != null && !repositoryId.equals(run.get(REPOSITORY_ID)))
+                return by + " (repository id " + run.getOrDefault(REPOSITORY_ID, "not given") + "), not by repository id " + repositoryId + ".";
+            if (workflow != null && !workflow.equals(workflowFile(run)))
+                return by + ", not by workflow " + workflow + ".";
+            if (ref != null && !glob(ref, run.getOrDefault(REF, "")))
+                return by + ", not from a ref matching " + ref + ".";
+            if (environment != null && !environment.equals(run.get(ENVIRONMENT)))
+                return by + (run.get(ENVIRONMENT) == null ? " outside any environment" : " in environment " + run.get(ENVIRONMENT))
+                    + ", not in environment " + environment + ".";
+            return null;
+        }
+
+        /** What a seal must name, for the sentence that says what a policy requires. */
+        String requirement() {
+            return (repository != null ? repository : "repository id " + repositoryId)
+                + (repository != null && repositoryId != null ? " (id " + repositoryId + ")" : "")
+                + (workflow == null ? "" : ", workflow " + workflow) + (ref == null ? "" : ", ref " + ref)
+                + (environment == null ? "" : ", environment " + environment);
+        }
+
+        /** The workflow file from the Build Config URI: what lies between the repository's workflows directory and "@ref". */
+        static String workflowFile(Map<String, String> run) {
+            String uri = run.getOrDefault(WORKFLOW, ""), prefix = run.getOrDefault(REPOSITORY, "\0") + "/.github/workflows/",
+                suffix = "@" + run.getOrDefault(REF, "\0");
+            return uri.startsWith(prefix) && uri.endsWith(suffix) && uri.length() > prefix.length() + suffix.length()
+                ? uri.substring(prefix.length(), uri.length() - suffix.length()) : null;
+        }
+
+        /** One line naming the run: repository, workflow and ref, and the environment when there is one. */
+        static String describe(Map<String, String> run) {
+            String repo = run.getOrDefault(REPOSITORY, "an unnamed repository");
+            String file = workflowFile(run);
+            return (repo.startsWith(GITHUB) ? repo.substring(GITHUB.length()) : repo)
+                + (file == null ? "" : " · " + file) + (run.get(REF) == null ? "" : " @ " + run.get(REF))
+                + (run.get(ENVIRONMENT) == null ? "" : " · environment " + run.get(ENVIRONMENT));
+        }
+    }
 
     public record TimestampRule(Boolean qualified, String sealedBefore) {}
 
@@ -68,11 +130,16 @@ public record Policy(String mode, Map<String, String> registries, List<Rule> pol
             // The EU lists vouch for every organisation with a qualified certificate, so the rule has to name one.
             if ("eu-trusted-list".equals(r.trust()) && (r.seal.organizationIdentifier() == null || r.seal.organizationIdentifier().isBlank()))
                 throw new IllegalArgumentException(at + "`seal.trust: eu-trusted-list` needs `seal.organizationIdentifier`");
+            // A run requirement that names no repository would take any repository's release workflow.
+            if (r.seal != null && r.seal.run() != null && blank(r.seal.run().repository()) && blank(r.seal.run().repositoryId()))
+                throw new IllegalArgumentException(at + "`seal.run` needs `repository` or `repositoryId`");
             try { r.sealedBefore(); }
             catch (RuntimeException e) { throw new IllegalArgumentException(at + "timestamp.sealedBefore is not an ISO-8601 instant"); }
         }
         return p;
     }
+
+    private static boolean blank(String s) { return s == null || s.isBlank(); }
 
     private static void oneOf(String what, String value, String... allowed) {
         if (!List.of(allowed).contains(value))

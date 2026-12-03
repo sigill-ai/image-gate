@@ -1,0 +1,101 @@
+{{- if .Values.recheck.enabled }}
+{{- if le (int .Values.recheck.minutes) 0 }}
+{{- fail "recheck.minutes must be above 0" }}
+{{- end }}
+# The recheck looks again at what is running. It is a pod of its own, so that the admission webhook keeps having no
+# Kubernetes credentials at all: only this pod may read namespaces and pods and write events.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-recheck
+  labels: {app.kubernetes.io/name: image-gate, app.kubernetes.io/instance: {{ .Release.Name }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-recheck-{{ .Release.Namespace }}
+  labels: {app.kubernetes.io/name: image-gate, app.kubernetes.io/instance: {{ .Release.Name }}}
+rules:
+  - {apiGroups: [""], resources: [namespaces, pods], verbs: [list]}
+  {{- if .Values.recheck.events }}
+  - {apiGroups: [""], resources: [events], verbs: [create]}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-recheck-{{ .Release.Namespace }}
+  labels: {app.kubernetes.io/name: image-gate, app.kubernetes.io/instance: {{ .Release.Name }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ .Release.Name }}-recheck-{{ .Release.Namespace }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Release.Name }}-recheck, namespace: {{ .Release.Namespace }}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-recheck
+  labels: {app.kubernetes.io/name: image-gate-recheck, app.kubernetes.io/instance: {{ .Release.Name }}}
+spec:
+  replicas: 1   # one is enough: a recheck that is away for a while stops nothing and misses nothing for good
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: image-gate-recheck, app.kubernetes.io/instance: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: image-gate-recheck, app.kubernetes.io/instance: {{ .Release.Name }}}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-recheck
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: recheck
+          image: "{{ .Values.image.repository }}{{ if .Values.image.digest }}@{{ .Values.image.digest }}{{ else }}:{{ .Values.image.tag | default .Chart.AppVersion }}{{ end }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - recheck
+            - --every={{ .Values.recheck.minutes | int }}
+            - --events={{ .Values.recheck.events }}
+            - --policy=/etc/image-gate/policy/policy.yaml
+            - --trust-dir=/etc/image-gate/trust
+            {{- $labels := list }}
+            {{- range $k, $v := .Values.namespaces.matchLabels }}
+            {{- $labels = append $labels (printf "%s=%v" $k $v) }}
+            {{- end }}
+            {{- if $labels }}
+            - --namespace-labels={{ join "," $labels }}
+            {{- end }}
+            - --exempt-namespaces={{ join "," (append .Values.namespaces.exempt .Release.Namespace | uniq) }}
+            {{- if .Values.euTrustedLists.enabled }}
+            - --eu-trusted-lists=/var/lib/image-gate/eu-trusted-lists
+            - --eu-trusted-lists-refresh={{ if .Values.euTrustedLists.existingClaim }}0{{ else }}{{ .Values.euTrustedLists.refreshHours | int }}{{ end }}
+            {{- end }}
+            {{- if .Values.dockerConfigSecret }}
+            - --docker-config=/etc/image-gate/docker/.dockerconfigjson
+            {{- end }}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {{ toJson .Values.resources }}
+          volumeMounts:
+            - {name: policy, mountPath: /etc/image-gate/policy, readOnly: true}
+            - {name: trust, mountPath: /etc/image-gate/trust, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            {{- if .Values.euTrustedLists.enabled }}
+            - {name: eu-trusted-lists, mountPath: /var/lib/image-gate/eu-trusted-lists, readOnly: {{ if .Values.euTrustedLists.existingClaim }}true{{ else }}false{{ end }}}
+            {{- end }}
+            {{- if .Values.dockerConfigSecret }}
+            - {name: docker, mountPath: /etc/image-gate/docker, readOnly: true}
+            {{- end }}
+      volumes:
+        - {name: policy, configMap: {name: {{ .Release.Name }}-policy}}
+        - {name: trust, configMap: {name: {{ .Values.trustConfigMap }}}}
+        - {name: tmp, emptyDir: {}}
+        {{- if .Values.euTrustedLists.enabled }}
+        - name: eu-trusted-lists
+          {{- if .Values.euTrustedLists.existingClaim }}
+          persistentVolumeClaim: {claimName: {{ .Values.euTrustedLists.existingClaim }}, readOnly: true}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- if .Values.dockerConfigSecret }}
+        - {name: docker, secret: {secretName: {{ .Values.dockerConfigSecret }}}}
+        {{- end }}
+{{- end }}
