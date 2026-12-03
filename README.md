@@ -10,7 +10,10 @@ image digest, made with an organisation's certificate and carrying an RFC 3161 t
 - **The gate never calls Sigill.** It reads the seal from the registry, next to the image, and checks it against
   trust material it holds locally. Sigill takes part once, when the image is sealed.
 - **One verifier, two wrappers today:** a Kubernetes admission webhook and a command-line tool for pipelines.
-- **No operator, no CRDs, no Kubernetes API access.** It reads a policy file and answers yes or no.
+- **No operator, no CRDs.** It reads a policy file and answers yes or no. The admission webhook has no
+  Kubernetes API access at all; the optional recheck of running pods is a pod of its own that may list pods.
+- **It can look again at what is running.** Admission decides once. The recheck asks the same question of every
+  running container, later, by the digest it actually runs: see [What is running](#what-is-running).
 
 | A seal proves | How |
 |---|---|
@@ -174,6 +177,48 @@ Two layers, both optional:
 1. **Which namespaces the webhook sees at all** — chart values `namespaces.exempt` and `namespaces.matchLabels`
    (for an opt-in rollout: only namespaces carrying a label are gated).
 2. **Which rule applies** — `match` in the policy: namespace globs, pod-name globs, pod labels.
+
+### What is running
+
+Admission decides when a pod is created, and never again. With `recheck.enabled` a separate pod asks, every
+`recheck.minutes` (15 by default), for each running container in the gated namespaces: would the gate admit the
+image this container actually runs, under the policy and the trust it has now? It reports what would be refused,
+as a log line and as a Warning event on the pod. It stops nothing.
+
+```
+$ kubectl -n shop-legacy describe pod old-batch
+  Warning  ImageGateRecheck  image-gate  Container old-batch runs registry.example.com/acme/payments-api@sha256:fc47…62de,
+           which the image gate would refuse now: No seal found for this image.
+
+$ kubectl -n image-gate logs deploy/image-gate-recheck
+{"time":"2026-12-03T09:32:58Z","recheck":"finding","namespace":"shop-legacy","pod":"old-batch","container":"old-batch",
+ "image":"registry.example.com/acme/payments-api@sha256:fc47…62de","policy":"acme-production","verdict":"FAIL","audit":false,
+ "reason":"No seal found for this image.\nPolicy \"acme-production\" requires a seal by organisation NTRNO-999999999."}
+{"time":"2026-12-03T09:32:58Z","recheck":"sweep","namespaces":3,"pods":6,"containers":6,"wouldRefuse":1,"wouldRefuseInAudit":1}
+```
+
+It finds:
+
+- **Pods that never passed the gate**: started before the gate was installed, while the webhook was away, or in
+  a namespace that was not gated yet.
+- **Images that no longer qualify**: the certificate was revoked, you set `sealedBefore` after an incident, the
+  seal was removed from the registry.
+- **A container that runs another image than its pod names.** The digest is the one the node reports for the
+  running container (`imageID`), compared with the digest the gate pinned at admission.
+
+What it cannot do:
+
+- **It trusts the node's report.** A node that lies about what it runs is not caught here.
+- **It does not look inside a container.** Files changed or processes started in a running container leave the
+  image digest as it was. That is the job of a runtime security tool.
+- **It does not stop or evict anything.** What to do with a finding is yours to decide.
+
+The recheck is the only part with Kubernetes credentials: its service account may list namespaces and pods
+cluster-wide and create events (a ClusterRole the chart adds only when `recheck.enabled`). The webhook pods keep
+having none. With `networkPolicy.enabled` the recheck also needs a network path to the API server: an `ipBlock`
+for its address in `networkPolicy.egress` on most network plugins, or on Cilium (where an `ipBlock` never matches
+the API server) a CiliumNetworkPolicy with `toEntities: [kube-apiserver]` for the recheck pod. The same check as a
+one-off, for a pipeline or by hand: `image-gate recheck` (exit 1 when something would be refused).
 
 ## Policy
 

@@ -92,6 +92,22 @@ public class Gate {
         return l;
     }
 
+    /** A decision that is not an admission: the recheck of running pods asks, and logs its own findings. */
+    Decision decideQuietly(String image, Workload w) {
+        return decide(current(), image, w == null ? Workload.NONE : w);
+    }
+
+    /** Whether {@code child} is one of the platform manifests of the image index {@code index} names by digest. */
+    boolean indexContains(ImageRef index, String child) {
+        try {
+            for (var m : JSON.readTree(current().registry.manifest(index, index.digest())).path("manifests"))
+                if (child.equals(m.path("digest").asText())) return true;
+        } catch (IOException | RuntimeException e) {
+            // Unreadable: not shown to be a platform of it.
+        }
+        return false;
+    }
+
     public Decision decide(String image, Workload w) {
         Decision d = decide(current(), image, w == null ? Workload.NONE : w);
         if (!logDecisions) return d;

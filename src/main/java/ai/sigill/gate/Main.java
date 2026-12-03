@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -22,6 +23,8 @@ public class Main {
           image-gate serve [options]                 Kubernetes admission webhook (/mutate, /validate, /healthz)
           image-gate certs <seal.p7s>... --out DIR   write the seal and TSA certificates a seal carries, to review and pin
           image-gate trusted-lists DIR               fetch the EU trusted lists into DIR and check their signatures
+          image-gate recheck [options]               ask again for every running container in the cluster: would its image
+                                                     be admitted now? exit 0 = all would, 1 = some would not, 2 = error
 
         Options
           --trust-dir DIR       pinned trust material: *.pem|*.crt|*.cer are trust anchors (seal certificates, CAs,
@@ -37,6 +40,11 @@ public class Main {
           --namespace NS, --pod NAME, --label K=V     verify: evaluate the policy as for this Kubernetes pod
           --port N              serve: default 8443
           --tls-cert FILE, --tls-key FILE             serve: PEM certificate chain and key (plain HTTP without)
+          --every MINUTES       recheck: keep running and ask again every MINUTES (without it: once)
+          --namespace-labels K=V[,K=V]   recheck: only namespaces with these labels (the ones the webhook gates)
+          --exempt-namespaces A[,B]      recheck: namespaces to leave out; default kube-system
+          --events true         recheck: also put a Warning event on each pod that would be refused
+          --kube-api URL, --kube-token FILE, --kube-ca FILE   recheck: another Kubernetes API than the cluster it runs in
         """;
 
     public static void main(String[] args) throws Exception {
@@ -73,8 +81,8 @@ public class Main {
             return lists > 0 && !stale ? 0 : 1;
         }
         Path report = path(opt, "report");
-        boolean serve = cmd.equals("serve");
-        if (!(serve && images.isEmpty()) && !(cmd.equals("verify") && !images.isEmpty())) {
+        boolean serve = cmd.equals("serve"), recheck = cmd.equals("recheck");
+        if (!((serve || recheck) && images.isEmpty()) && !(cmd.equals("verify") && !images.isEmpty())) {
             System.err.print(USAGE);
             return 2;
         }
@@ -86,12 +94,14 @@ public class Main {
             TrustedLists eu = new TrustedLists(path(opt, "eu-trusted-lists"), false);
             // verify is a one-off, so it fetches first. serve reads the directory before it answers, and fetches before
             // answering only when the directory gave it nothing to go on; later fetches run in the background.
-            int lists = eu.refresh(fetchEvery > 0 && !serve);
-            if (serve && lists == 0 && fetchEvery > 0) lists = eu.refresh(true);
+            // recheck with --every runs as long as serve does, and keeps its lists the same way.
+            boolean keepsRunning = serve || (recheck && opt.containsKey("every"));
+            int lists = eu.refresh(fetchEvery > 0 && !keepsRunning);
+            if (keepsRunning && lists == 0 && fetchEvery > 0) lists = eu.refresh(true);
             verifier.euTrustedLists(eu::source);
             System.err.println("image-gate: " + eu.status() + (lists > 0 ? "" : " — until some are, `trust: eu-trusted-list` refuses everything"
                 + (fetchEvery > 0 ? "" : "; fill the directory with `image-gate trusted-lists`")));
-            if (serve) {
+            if (keepsRunning) {
                 // Every hour: read the directory again, and fetch when it is time or while there is nothing to go on.
                 var timer = Executors.newSingleThreadScheduledExecutor(r -> {
                     Thread t = new Thread(r, "eu-trusted-lists");
@@ -121,6 +131,39 @@ public class Main {
             new Webhook(gate).start(port, path(opt, "tls-cert"), path(opt, "tls-key"));
             System.err.println("image-gate: serving on :" + port + " with " + verifier.anchors() + " pinned trust anchor(s)");
             Thread.currentThread().join();
+        }
+
+        if (recheck) {
+            Recheck sweep = new Recheck(gate, Recheck.kube(opt.get("kube-api"), path(opt, "kube-token"), path(opt, "kube-ca")),
+                opt.get("namespace-labels"), Set.of(opt.getOrDefault("exempt-namespaces", "kube-system").split(",")),
+                Boolean.parseBoolean(opt.getOrDefault("events", "false")));
+            if (!opt.containsKey("every")) {
+                Recheck.Result r = sweep.run();
+                for (Recheck.Finding f : r.findings()) {
+                    line("pod", f.namespace() + "/" + f.pod() + " · container " + f.container());
+                    line("image", f.image());
+                    if (f.policy() != null) line("policy", f.policy());
+                    line("verdict", f.verdict() + (f.audit() ? " (audit mode: would be allowed anyway)" : ""));
+                    line("reason", f.reason().replace("\n", "\n              "));
+                    System.out.println();
+                }
+                long refused = r.findings().stream().filter(f -> !f.audit()).count();
+                System.out.println(r.containers() + " running container(s) in " + r.pods() + " pod(s), " + r.namespaces() + " namespace(s): "
+                    + (refused == 0 ? "all would be admitted now" : refused + " would be refused now")
+                    + (r.findings().size() > refused ? "; " + (r.findings().size() - refused) + " more under audit rules" : "") + ".");
+                return refused == 0 ? 0 : 1;
+            }
+            long minutes = Long.parseLong(opt.get("every"));
+            if (minutes <= 0) { System.err.println("--every needs a number of minutes above 0"); return 2; }
+            System.err.println("image-gate: rechecking running pods every " + minutes + " minute(s)");
+            while (true) {
+                try {
+                    Recheck.log(sweep.run());
+                } catch (Exception e) {   // the API or the registry away for a moment: say so and ask again next time
+                    System.err.println("image-gate: recheck failed: " + e.getMessage());
+                }
+                Thread.sleep(minutes * 60_000);
+            }
         }
 
         Workload w = new Workload(opt.get("namespace"), opt.get("pod"), labels);
