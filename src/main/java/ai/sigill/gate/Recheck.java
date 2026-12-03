@@ -136,16 +136,17 @@ final class Recheck {
             // A bare image id (an image loaded onto the node, not pulled) says nothing about a manifest.
             d = gate.decideUnchecked(image, w, "The node reports no registry digest for this container, so what it runs cannot be checked.");
         else {
-            String running = m.group(1), digest = running;
-            if (ref.digest() != null && !ref.digest().equals(running)) {
-                // A runtime may report another digest of the same image than the one the pod names: the platform's
-                // manifest for an index, or the index for a platform's manifest. Then the seal is on what the pod
-                // names. Any other digest is judged as it is, and the finding says that the two differ.
-                if (sameImage(ref, running)) digest = ref.digest();
-                else note = "\nThe node reports " + running + " for this container; the pod names " + ref.digest() + ".";
-            }
-            subject = ref.name() + "@" + digest;
+            String running = m.group(1), named = ref.digest();
+            subject = ref.name() + "@" + running;
             d = gate.decide(subject, w);
+            // A runtime may report another digest of the same image than the one the pod names: the platform's
+            // manifest for an index, or the index for a platform's manifest. Then the seal may be on what the pod
+            // names. Only asked after the gate looked for a seal and found none that passes (pinned is set): a rule
+            // that decides without the registry must not make the recheck contact one either.
+            if (!(d.allowed() && !d.audit()) && d.pinned() != null && named != null && !named.equals(running)) {
+                if (sameImage(ref, running)) d = gate.decide(subject = ref.name() + "@" + named, w);
+                else note = "\nThe node reports " + running + " for this container; the pod names " + named + ".";
+            }
         }
         if (d.allowed() && !d.audit()) return null;
         return new Finding(w.namespace(), w.name(), uid, container, subject, d.policy(), d.verdict().name(), d.audit(), d.reason() + note);
@@ -157,7 +158,8 @@ final class Recheck {
         if (same.contains(pair)) return true;
         if (!gate.indexContains(named, running) && !gate.indexContains(ImageRef.parse(named.name() + "@" + running), named.digest())) return false;
         if (same.size() > 10_000) same.clear();
-        return same.add(pair) || true;
+        same.add(pair);
+        return true;
     }
 
     /** One Warning event per finding; its name is fixed by what it says, so a repeat sweep does not pile them up. */

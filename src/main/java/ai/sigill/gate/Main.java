@@ -11,7 +11,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -49,7 +48,14 @@ public class Main {
 
     public static void main(String[] args) throws Exception {
         System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", System.getProperty("org.slf4j.simpleLogger.defaultLogLevel", "error"));
-        System.exit(run(args));
+        int code;
+        try {
+            code = run(args);
+        } catch (Exception e) {   // a missing policy or trust directory, a bad option value: an error, not a refusal
+            System.err.println("image-gate: " + e);
+            code = 2;
+        }
+        System.exit(code);
     }
 
     static int run(String[] args) throws Exception {
@@ -147,15 +153,15 @@ public class Main {
                     Boolean.parseBoolean(opt.getOrDefault("events", "false")));
                 if (minutes == 0) once = sweep.run();
             } catch (Exception e) {   // not a finding: a pipeline must be able to tell the two apart
-                System.err.println("image-gate: recheck failed: " + e.getMessage());
+                System.err.println("image-gate: recheck failed: " + e);
                 return 2;
             }
             if (once != null) {
                 Recheck.Result r = once;
                 for (Recheck.Finding f : r.findings()) {
                     // Names and reasons come from pod specs and registries: no control characters onto a terminal.
-                    line("pod", printable(f.namespace() + "/" + f.pod() + " · container " + f.container()));
-                    line("image", printable(f.image()));
+                    line("pod", printable(f.namespace() + "/" + f.pod() + " · container " + f.container()).replace('\n', '?'));
+                    line("image", printable(f.image()).replace('\n', '?'));
                     if (f.policy() != null) line("policy", f.policy());
                     line("verdict", f.verdict() + (f.audit() ? " (audit mode: would be allowed anyway)" : ""));
                     line("reason", printable(f.reason()).replace("\n", "\n              "));
@@ -172,7 +178,7 @@ public class Main {
                 try {
                     Recheck.log(sweep.run());
                 } catch (Exception e) {   // the API or the registry away for a moment: say so and ask again next time
-                    System.err.println("image-gate: recheck failed: " + e.getMessage());
+                    System.err.println("image-gate: recheck failed: " + e);
                 }
                 Thread.sleep(minutes * 60_000);
             }
@@ -230,7 +236,7 @@ public class Main {
         return opt.containsKey(name) ? Path.of(opt.get(name)) : null;
     }
 
-    private static String printable(String s) { return s.replaceAll("[\\p{Cntrl}&&[^\n]]", "?"); }
+    private static String printable(String s) { return s.replaceAll("[\\p{Cc}&&[^\n]]", "?"); }
 
     private static void line(String label, String value) {
         System.out.printf("%-13s %s%n", label, value);

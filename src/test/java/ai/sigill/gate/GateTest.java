@@ -351,6 +351,14 @@ class GateTest {
         assertEquals(Verdict.PASS, gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + both, Workload.NONE).verdict());
     }
 
+    @Test void aRunWrittenAsRolesTheSignerClaimsIsNotARunIdentity() throws Exception {
+        // signer-attributes-v2 describes the signer, and validators show its strings as claimed roles. Sigill does not
+        // write a run there, so a seal that has one there did not get it from Sigill's run-identity path.
+        String digest = push("run-as-roles");
+        attach(digest, TestPki.sealWithRuns(java.util.List.of(acme), java.util.List.of(RELEASE_RUN), digest, tsa, AN_HOUR_AGO, true));
+        assertDenied(gate(RUN_POLICY, pinnedCerts).decide(repo + "@" + digest, Workload.NONE), "does not say which run made it");
+    }
+
     @Test void theRunIdentityIsReadFromASealThePlatformMade() throws Exception {
         // A hybrid seal from Sigill's own builder (platform test RunIdentity_IsCarriedAndSignedByBothSigners): a classical
         // and an ML-DSA signer, each carrying the same three attributes. This is the bytes-level agreement between the

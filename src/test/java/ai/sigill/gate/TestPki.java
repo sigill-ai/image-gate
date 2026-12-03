@@ -141,11 +141,16 @@ class TestPki {
     }
 
     /**
-     * The same shape built by hand, so that each signer can carry a run identity: {@code signer-attributes-v2} with
-     * claimed attributes, which is what Sigill's {@code runIdentity} adds. One entry of {@code runs} per signer
-     * (attribute OID → value); null leaves the attribute out for that signer.
+     * The same shape built by hand, so that each signer can carry a run identity: one signed attribute per fact,
+     * which is what Sigill's {@code runIdentity} adds. One entry of {@code runs} per signer (attribute OID → value);
+     * null leaves them out for that signer.
      */
     static byte[] sealWithRuns(List<Entity> signers, List<Map<String, String>> runs, String digest, Entity tsa, Instant when) throws Exception {
+        return sealWithRuns(signers, runs, digest, tsa, when, false);
+    }
+
+    /** {@code asClaimedRoles}: the values as claimed attributes of signer-attributes-v2 instead, where the gate must not read them. */
+    static byte[] sealWithRuns(List<Entity> signers, List<Map<String, String>> runs, String digest, Entity tsa, Instant when, boolean asClaimedRoles) throws Exception {
         byte[] hash = java.util.HexFormat.of().parseHex(digest.substring(7));
         var sha256 = new org.bouncycastle.asn1.x509.AlgorithmIdentifier(org.bouncycastle.asn1.nist.NISTObjectIdentifiers.id_sha256, org.bouncycastle.asn1.DERNull.INSTANCE);
         var infos = new org.bouncycastle.asn1.ASN1EncodableVector();
@@ -160,7 +165,9 @@ class TestPki {
             attrs.add(attribute(org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers.id_aa_signingCertificateV2,
                 new org.bouncycastle.asn1.ess.SigningCertificateV2(new org.bouncycastle.asn1.ess.ESSCertIDv2(
                     sha256, java.security.MessageDigest.getInstance("SHA-256").digest(signer.cert.getEncoded())))));
-            if (runs.get(i) != null) {
+            if (runs.get(i) != null && !asClaimedRoles)
+                runs.get(i).forEach((oid, value) -> attrs.add(attribute(new org.bouncycastle.asn1.ASN1ObjectIdentifier(oid), new org.bouncycastle.asn1.DERUTF8String(value))));
+            if (runs.get(i) != null && asClaimedRoles) {
                 var claimed = new org.bouncycastle.asn1.ASN1EncodableVector();
                 runs.get(i).forEach((oid, value) -> claimed.add(new org.bouncycastle.asn1.DERSequence(new org.bouncycastle.asn1.ASN1Encodable[] {
                     new org.bouncycastle.asn1.ASN1ObjectIdentifier(oid), new org.bouncycastle.asn1.DERSet(new org.bouncycastle.asn1.DERUTF8String(value))})));

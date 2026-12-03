@@ -214,7 +214,8 @@ It finds:
 
 What it cannot do:
 
-- **It trusts the node's report.** A node that lies about what it runs is not caught here.
+- **It trusts the node's report.** A node that lies about what it runs is not caught here, and a runtime may
+  report another digest of the same image than the pod names; the finding then shows both.
 - **It does not look inside a container.** Files changed or processes started in a running container leave the
   image digest as it was. That is the job of a runtime security tool.
 - **It cannot check an image that was loaded onto a node instead of pulled.** The node has no registry digest
@@ -320,9 +321,12 @@ A rule with `seal.run` admits only a seal that names such a run:
 - **Who can change what counts as a release is then whoever owns this policy**, not whoever administers the
   sealing account: a seal made by hand, with an API key, by another repository or by another workflow carries no
   such run, or another one, and is refused.
-- **It is a claim under the seal**, made by the party that verified GitHub's token. It is as trustworthy as the
-  seal, and it counts only once the signature does. In a hybrid seal both signatures must carry the same run.
+- **Sigill writes it, under the seal's key.** It is not GitHub's signature. It is as trustworthy as the seal: pin
+  the certificate you expect, and it counts only once the signature does. In a hybrid seal both signatures must
+  carry the same run.
 - **`repository` can be renamed and re-created; `repositoryId` cannot.** Name the id where that matters.
+- **`ref` is only as strict as GitHub makes it.** Whoever can push a tag or branch that fits the pattern runs
+  their own version of the workflow file. Protect those refs in GitHub.
 - **`environment` is the environment's name.** Whether it has required reviewers is a setting in GitHub.
 - **It does not say what the workflow built.** Keep build provenance for that.
 

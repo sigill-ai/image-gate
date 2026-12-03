@@ -139,6 +139,27 @@ class RecheckTest {
         assertEquals(List.of("dev/c"), r.findings().stream().map(f -> f.namespace() + "/" + f.pod()).toList(), "only the name no rule can cover");
     }
 
+    @Test void noRegistryIsAskedWhereAdmissionAsksNone() throws Exception {
+        // A pod names one digest and the node reports another, on a host of the pod's choosing. A rule that decides
+        // without looking (allow, deny, none) must not make the recheck fetch anything from that host.
+        List<String> seen = new java.util.concurrent.CopyOnWriteArrayList<>();
+        HttpServer probe = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        probe.createContext("/", x -> { seen.add(x.getRequestURI().toString()); x.sendResponseHeaders(404, -1); x.close(); });
+        probe.start();
+        try {
+            Registry registry = new Registry(Map.of("internal.example", "http://127.0.0.1:" + probe.getAddress().getPort()), null);
+            String a = "internal.example/team/app@sha256:" + "a".repeat(64), b = "internal.example/team/app@sha256:" + "b".repeat(64);
+            for (String policy : List.of(ALLOW_ANYTHING, ALLOW_ANYTHING.replace("allow", "deny"), GateTest.ACME_POLICY)) {
+                Cluster c = new Cluster().namespace("dev");
+                c.pod("dev", "p", a, b);
+                new Recheck(new Gate(Policy.parse(policy), registry, GateTest.pinnedCerts), c, "", Set.of(), false).run();
+                assertEquals(List.of(), seen, policy);
+            }
+        } finally {
+            probe.stop(0);
+        }
+    }
+
     @Test void initContainersAndCrashLoopsAreLookedAt() throws Exception {
         String id = GateTest.repo + "@" + GateTest.push("rc-states");
         Cluster c = new Cluster().namespace("production");
@@ -168,6 +189,14 @@ class RecheckTest {
         Cluster other = new Cluster().namespace("production");
         other.pod("production", "multi-2", GateTest.repo + "@" + child, GateTest.repo + "@" + unsealedIndex);
         assertEquals(List.of(), recheck(other, GateTest.ACME_POLICY, "", false).findings());
+        // A sealed index reported for a pod that names one of its (unsealed) platform manifests: what is reported passes.
+        String plain = GateTest.registry.push("acme/payments-api", "rc-arm64", "arm64 " + System.nanoTime());
+        String sealedIndex = GateTest.registry.push("acme/payments-api", "rc-multi-3",
+            ("{\"schemaVersion\":2,\"manifests\":[{\"digest\":\"" + plain + "\"}]}").getBytes(StandardCharsets.UTF_8));
+        GateTest.attach(sealedIndex, TestPki.seal(GateTest.acme, sealedIndex, GateTest.tsa, GateTest.AN_HOUR_AGO));
+        Cluster third = new Cluster().namespace("production");
+        third.pod("production", "multi-3", GateTest.repo + "@" + plain, GateTest.repo + "@" + sealedIndex);
+        assertEquals(List.of(), recheck(third, GateTest.ACME_POLICY, "", false).findings());
     }
 
     @Test void anImageThatNoLongerQualifiesIsFoundAfterThePolicyChanges() throws Exception {
