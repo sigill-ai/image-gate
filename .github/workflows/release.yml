@@ -1,7 +1,8 @@
 # Publishing a GitHub release builds the image and the chart, pushes both to GHCR, and seals both with Sigill —
 # the way this gate expects images to be sealed. The seals sit next to the image and the chart as OCI referrers,
-# and on the GitHub release. To publish an existing release again, start it by hand from that tag
-# ("Use workflow from" → Tags): the run then builds the tag it runs on, and the seals name that tag.
+# and on the GitHub release. To publish a release again, start it by hand from that tag ("Use workflow
+# from" → Tags): the run then builds the tag it runs on, and the seals name that tag. A run started from a
+# tag uses that tag's copy of this file, so this holds for releases after 0.3.0; do not re-run older tags.
 name: Release
 
 on:
