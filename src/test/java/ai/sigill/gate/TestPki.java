@@ -140,6 +140,65 @@ class TestPki {
         return DSSUtils.toByteArray(service.signDocument(doc, p, new SignatureValue(SignatureAlgorithm.RSA_SHA256, s.sign())));
     }
 
+    /**
+     * The same shape built by hand, so that each signer can carry a run identity: {@code signer-attributes-v2} with
+     * claimed attributes, which is what Sigill's {@code runIdentity} adds. One entry of {@code runs} per signer
+     * (attribute OID → value); null leaves the attribute out for that signer.
+     */
+    static byte[] sealWithRuns(List<Entity> signers, List<Map<String, String>> runs, String digest, Entity tsa, Instant when) throws Exception {
+        byte[] hash = java.util.HexFormat.of().parseHex(digest.substring(7));
+        var sha256 = new org.bouncycastle.asn1.x509.AlgorithmIdentifier(org.bouncycastle.asn1.nist.NISTObjectIdentifiers.id_sha256, org.bouncycastle.asn1.DERNull.INSTANCE);
+        var infos = new org.bouncycastle.asn1.ASN1EncodableVector();
+        var certs = new org.bouncycastle.asn1.ASN1EncodableVector();
+        for (int i = 0; i < signers.size(); i++) {
+            Entity signer = signers.get(i);
+            var holder = new org.bouncycastle.cert.X509CertificateHolder(signer.cert.getEncoded());
+            var attrs = new org.bouncycastle.asn1.ASN1EncodableVector();
+            attrs.add(attribute(org.bouncycastle.asn1.cms.CMSAttributes.contentType, org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers.data));
+            attrs.add(attribute(org.bouncycastle.asn1.cms.CMSAttributes.signingTime, new org.bouncycastle.asn1.cms.Time(Date.from(when))));
+            attrs.add(attribute(org.bouncycastle.asn1.cms.CMSAttributes.messageDigest, new org.bouncycastle.asn1.DEROctetString(hash)));
+            attrs.add(attribute(org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers.id_aa_signingCertificateV2,
+                new org.bouncycastle.asn1.ess.SigningCertificateV2(new org.bouncycastle.asn1.ess.ESSCertIDv2(
+                    sha256, java.security.MessageDigest.getInstance("SHA-256").digest(signer.cert.getEncoded())))));
+            if (runs.get(i) != null) {
+                var claimed = new org.bouncycastle.asn1.ASN1EncodableVector();
+                runs.get(i).forEach((oid, value) -> claimed.add(new org.bouncycastle.asn1.DERSequence(new org.bouncycastle.asn1.ASN1Encodable[] {
+                    new org.bouncycastle.asn1.ASN1ObjectIdentifier(oid), new org.bouncycastle.asn1.DERSet(new org.bouncycastle.asn1.DERUTF8String(value))})));
+                attrs.add(attribute(new org.bouncycastle.asn1.ASN1ObjectIdentifier("0.4.0.19122.1.1"),
+                    new org.bouncycastle.asn1.DERSequence(new org.bouncycastle.asn1.DERTaggedObject(true, 0, new org.bouncycastle.asn1.DERSequence(claimed)))));
+            }
+            var signed = new org.bouncycastle.asn1.DERSet(attrs);
+            Signature s = Signature.getInstance("SHA256withRSA");
+            s.initSign(signer.key.getPrivate());
+            s.update(signed.getEncoded("DER"));
+            infos.add(new org.bouncycastle.asn1.cms.SignerInfo(
+                new org.bouncycastle.asn1.cms.SignerIdentifier(new org.bouncycastle.asn1.cms.IssuerAndSerialNumber(holder.getIssuer(), holder.getSerialNumber())),
+                sha256, signed,
+                new org.bouncycastle.asn1.x509.AlgorithmIdentifier(org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers.sha256WithRSAEncryption, org.bouncycastle.asn1.DERNull.INSTANCE),
+                new org.bouncycastle.asn1.DEROctetString(s.sign()), null));
+            certs.add(holder.toASN1Structure());
+        }
+        var signedData = new org.bouncycastle.asn1.cms.SignedData(new org.bouncycastle.asn1.DERSet(sha256),
+            new org.bouncycastle.asn1.cms.ContentInfo(org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers.data, null),
+            new org.bouncycastle.asn1.DERSet(certs), null, new org.bouncycastle.asn1.DERSet(infos));
+        byte[] cms = new org.bouncycastle.asn1.cms.ContentInfo(org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers.signedData, signedData).getEncoded("DER");
+        if (tsa == null) return cms;
+        // The signature timestamp is added by DSS, as on a seal DSS made itself.
+        CAdESSignatureParameters p = new CAdESSignatureParameters();
+        p.setSignatureLevel(SignatureLevel.CAdES_BASELINE_T);
+        p.setDetachedContents(List.of(new DigestDocument(DigestAlgorithm.SHA256, Registry.base64(digest.substring(7)))));
+        CAdESService service = new CAdESService(new CommonCertificateVerifier());
+        KeyEntityTSPSource tsp = new KeyEntityTSPSource(tsa.key.getPrivate(), tsa.cert, List.of(tsa.cert));
+        tsp.setProductionTime(Date.from(when));
+        tsp.setTsaPolicy("1.2.3.4");
+        service.setTspSource(tsp);
+        return DSSUtils.toByteArray(service.extendDocument(new eu.europa.esig.dss.model.InMemoryDocument(cms), p));
+    }
+
+    private static org.bouncycastle.asn1.cms.Attribute attribute(org.bouncycastle.asn1.ASN1ObjectIdentifier type, org.bouncycastle.asn1.ASN1Encodable value) {
+        return new org.bouncycastle.asn1.cms.Attribute(type, new org.bouncycastle.asn1.DERSet(value));
+    }
+
     static void writePem(Path file, X509Certificate cert) throws IOException, java.security.cert.CertificateEncodingException {
         Files.writeString(file, "-----BEGIN CERTIFICATE-----\n" + Base64.getMimeEncoder(64, "\n".getBytes()).encodeToString(cert.getEncoded())
             + "\n-----END CERTIFICATE-----\n");

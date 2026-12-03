@@ -22,6 +22,11 @@ import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
 import eu.europa.esig.dss.spi.x509.revocation.crl.ExternalResourcesCRLSource;
 import eu.europa.esig.dss.validation.SignedDocumentValidator;
 import eu.europa.esig.dss.validation.reports.Reports;
+import org.bouncycastle.asn1.ASN1ObjectIdentifier;
+import org.bouncycastle.asn1.ASN1Sequence;
+import org.bouncycastle.asn1.ASN1Set;
+import org.bouncycastle.asn1.ASN1TaggedObject;
+import org.bouncycastle.asn1.ASN1UTF8String;
 import org.bouncycastle.asn1.x500.style.BCStyle;
 import org.bouncycastle.asn1.x500.style.IETFUtils;
 import org.bouncycastle.cert.X509CertificateHolder;
@@ -73,13 +78,16 @@ public class SealVerifier {
      *                           when no lists are loaded or they do not cover its certificate
      * @param qualifiedCertificate the lists say its certificate is a qualified certificate for electronic seals
      * @param unqualifiedTimestamp the seal carries a timestamp the lists do not confirm as qualified
+     * @param run                the run identity every signer of the seal carries (attribute OID → value); empty
+     *                           when the seal names no run. It is a claim under the seal, so it counts only once
+     *                           the signatures do.
      */
     public record Seal(Indication indication, SubIndication subIndication, List<String> errors,
                        String organization, String organizationIdentifier, String commonName,
                        boolean pinnedCertificate, Instant sealedAt, boolean qualifiedTimestamp, String tsa,
                        String algorithm, Instant revokedAt, String etsiReport,
                        String postQuantum, String postQuantumFailure, String level, boolean qualifiedCertificate,
-                       boolean unqualifiedTimestamp) {
+                       boolean unqualifiedTimestamp, Map<String, String> run) {
         String sealer() {
             String who = organization != null ? organization : commonName != null ? commonName : "an unnamed certificate";
             return organizationIdentifier == null ? who : who + " (" + organizationIdentifier + ")";
@@ -168,6 +176,7 @@ public class SealVerifier {
         }
         SimpleReport sr = reports.getSimpleReport();
         String etsi = reports.getXmlValidationReport();
+        Map<String, String> run = runIdentity(p7s);
         List<Seal> seals = new ArrayList<>();
         for (String id : sr.getSignatureIdList()) {
             SignatureWrapper sig = reports.getDiagnosticData().getSignatureById(id);
@@ -216,7 +225,7 @@ public class SealVerifier {
                     + ", " + (sig.getDigestAlgorithm() == null ? "?" : sig.getDigestAlgorithm().getName()),
                 revokedAt, etsi, pq == null ? null : pq.signer, pq == null ? null : pq.failure,
                 level == null ? null : level.getReadable(), level != null && QUALIFIED_SEAL_CERTIFICATE.contains(level),
-                unqualified));
+                unqualified, run));
         }
         return seals.isEmpty() ? List.of(failed("the seal contains no classic signature this gate can validate")) : seals;
     }
@@ -315,6 +324,41 @@ public class SealVerifier {
 
     private static Seal failed(String why) {
         return new Seal(Indication.TOTAL_FAILED, SubIndication.FORMAT_FAILURE, List.of(why),
-            null, null, null, false, null, false, null, "?", null, null, null, null, null, false, false);
+            null, null, null, false, null, false, null, "?", null, null, null, null, null, false, false, Map.of());
+    }
+
+    /**
+     * The run identity a seal carries: the claimed attributes of {@code signer-attributes-v2} whose types are in
+     * Fulcio's arc, each a single UTF8String. Every signer in the seal must carry the same set, the post-quantum
+     * one included: an attribute that only one signature covers, or that an added signer contradicts, counts as
+     * none. Who the signers are, and whether their signatures hold, is judged elsewhere.
+     */
+    static Map<String, String> runIdentity(byte[] p7s) {
+        try {
+            Map<String, String> common = null;
+            for (SignerInformation signer : new CMSSignedData(p7s).getSignerInfos()) {
+                Map<String, String> claimed = new java.util.TreeMap<>();
+                var attribute = signer.getSignedAttributes() == null ? null
+                    : signer.getSignedAttributes().get(new ASN1ObjectIdentifier("0.4.0.19122.1.1"));
+                if (attribute != null)
+                    for (var part : ASN1Sequence.getInstance(attribute.getAttrValues().getObjectAt(0))) {
+                        ASN1TaggedObject tagged = ASN1TaggedObject.getInstance(part);
+                        if (tagged.getTagNo() != 0) continue;   // [0] claimedAttributes
+                        for (var each : ASN1Sequence.getInstance(tagged, true)) {
+                            ASN1Sequence attr = ASN1Sequence.getInstance(each);
+                            String type = ASN1ObjectIdentifier.getInstance(attr.getObjectAt(0)).getId();
+                            if (!type.startsWith(Policy.RunRule.ARC)) continue;
+                            ASN1Set values = ASN1Set.getInstance(attr.getObjectAt(1));
+                            if (values.size() != 1 || !(values.getObjectAt(0) instanceof ASN1UTF8String value)
+                                || claimed.put(type, value.getString()) != null) return Map.of();
+                        }
+                    }
+                if (common == null) common = claimed;
+                else if (!common.equals(claimed)) return Map.of();
+            }
+            return common == null ? Map.of() : java.util.Collections.unmodifiableMap(common);
+        } catch (Exception e) {
+            return Map.of();
+        }
     }
 }

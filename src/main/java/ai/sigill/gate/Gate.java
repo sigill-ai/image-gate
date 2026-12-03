@@ -210,6 +210,9 @@ public class Gate {
                           || (want.organization() != null && !want.organization().equals(s.organization()))))
             return fail(s, "Sealed by " + s.sealer() + ", not by the expected organisation "
                 + (want.organizationIdentifier() != null ? want.organizationIdentifier() : want.organization()) + ".");
+        // …and, when the rule asks, the run that made it. The certificate says who sealed; this says which release process asked.
+        String notThatRun = want == null || want.run() == null ? null : want.run().mismatch(s.run());
+        if (notThatRun != null) return fail(s, notThatRun + "\n" + requirement(rule));
         // 3. A trusted timestamp proves when.
         if (s.sealedAt() == null)
             return fail(s, "The seal carries no timestamp this gate trusts, so its sealing time is unproven.");
@@ -229,6 +232,7 @@ public class Gate {
         return new Cached(Verdict.PASS, "Sealed by " + s.sealer() + " " + UTC.format(s.sealedAt())
             + (s.level() == null ? "" : ", " + s.level())
             + (s.qualifiedTimestamp() ? ", qualified timestamp" : "")
+            + (s.run().isEmpty() ? "" : "; made by " + Policy.RunRule.describe(s.run()))
             + (s.postQuantum() == null ? "." : "; post-quantum signature by " + s.postQuantum() + " verified."),
             s, System.currentTimeMillis() + PASS_TTL_MS);
     }
@@ -241,6 +245,7 @@ public class Gate {
         var want = rule.seal();
         String who = want == null ? null : want.organizationIdentifier() != null ? want.organizationIdentifier() : want.organization();
         return "Policy \"" + rule.name() + "\" requires a seal" + (who == null ? "" : " by organisation " + who)
+            + (want == null || want.run() == null ? "" : ", made by a run of " + want.run().requirement())
             + (rule.qualified() ? " with a qualified timestamp." : ".");
     }
 

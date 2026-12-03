@@ -181,6 +181,7 @@ public class Main {
                 if (s.sealedAt() != null)
                     line("time", Gate.utc(s.sealedAt()) + " · " + (s.qualifiedTimestamp() ? "qualified timestamp by " + s.tsa() + " (EU trusted lists)"
                         : "timestamp by " + s.tsa()));
+                if (!s.run().isEmpty()) line("made by", Policy.RunRule.describe(s.run()) + " (run identity in the seal)");
                 if (s.revokedAt() != null) line("revocation", "certificate revoked " + Gate.utc(s.revokedAt()));
                 if (s.postQuantum() != null && s.postQuantumFailure() == null)
                     line("post-quantum", "ML-DSA signature by " + s.postQuantum() + " verified (pinned certificate; checked outside EU DSS)");
